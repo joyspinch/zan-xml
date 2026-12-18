@@ -1,0 +1,27 @@
+{
+  "opt_wave13_enterprise": {
+    "arc": true,
+    "out": "tests/conformance/opt_wave13_enterprise.out",
+    "src": "tests/conformance/opt_wave13_enterprise.zan"
+  },
+  "xml_doc": {
+    "arc": true,
+    "out": "tests/conformance/xml_doc.out",
+    "src": "tests/conformance/xml_doc.zan"
+  },
+  "xml_roundtrip": {
+    "arc": true,
+    "out": "tests/conformance/xml_roundtrip.out",
+    "src": "tests/conformance/xml_roundtrip.zan"
+  },
+  "xml_sql_fs_round13": {
+    "arc": true,
+    "out": "tests/conformance/xml_sql_fs_round13.out",
+    "src": "tests/conformance/xml_sql_fs_round13.zan"
+  },
+  "xml_subsystem_hardening": {
+    "arc": true,
+    "out": "tests/conformance/xml_subsystem_hardening.out",
+    "src": "tests/conformance/xml_subsystem_hardening.zan"
+  }
+}
