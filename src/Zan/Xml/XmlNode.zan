@@ -193,7 +193,7 @@ public class XmlNode {
         }
         int idx = IndexOfAttr(attrName);
         if (idx >= 0) { return attrs[idx].value; }
-        if (attrs != null && NativeMemory.Find((nint)attrName, 0, 58, attrName.Length) < 0) {
+        if (attrs != null && Buffer.IndexOf(attrName, 0, attrName.Length, (byte)58) < 0) {
             for (int i = 0; i < attrs.Count; i = i + 1) {
                 if (XmlNode.MatchesLocal(attrs[i].name, attrName)) {
                     return attrs[i].value;
@@ -240,14 +240,14 @@ public class XmlNode {
         if (qlen <= wlen) { return false; }
         int start = qlen - wlen;
         if ((qname[start - 1] & 255) != 58) { return false; }  // 必须是 ':' 后缀
-        return NativeMemory.Compare((nint)qname + (nint)start, (nint)want, wlen) == 0;
+        return Buffer.SequenceEqual(qname, start, want, 0, wlen);
     }
 
     // 子节点按名匹配规则：先精确匹配原样名字；查询名不带 ':'
     // 时再回退零分配本地名匹配。带前缀的查询只做精确匹配。
     public bool MatchesName(string want) {
         if (name == want) { return true; }
-        if (want == null || NativeMemory.Find((nint)want, 0, 58, want.Length) >= 0) { return false; }
+        if (want == null || Buffer.IndexOf(want, 0, want.Length, (byte)58) >= 0) { return false; }
         return XmlNode.MatchesLocal(name, want);
     }
 
@@ -266,7 +266,7 @@ public class XmlNode {
             return null;
         }
         if (children == null) { return null; }
-        bool hasColon = NativeMemory.Find((nint)name, 0, 58, name.Length) >= 0;
+        bool hasColon = Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0;
         XmlNode local = null;
         for (int i = 0; i < children.Count; i++) {
             XmlNode c = children[i];
@@ -281,7 +281,7 @@ public class XmlNode {
     public List<XmlNode> Elements(string name) {
         List<XmlNode> outList = new List<XmlNode>();
         if (children == null || name == null) { return outList; }
-        bool hasColon = NativeMemory.Find((nint)name, 0, 58, name.Length) >= 0;
+        bool hasColon = Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0;
         int n = children.Count;
         for (int i = 0; i < n; i = i + 1) {
             XmlNode c = children[i];
