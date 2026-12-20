@@ -67,7 +67,18 @@ public class XmlDocument {
     // 读取并解析 <paramref name="path"/> 处的文件。文件
     // 读不了（不存在/无权限）按 IO 异常抛；内容非法按
     // <see cref="XmlException"/> 抛。
+    public const long MaxFileBytes = 67108864L; // 64 MiB
+
     public static XmlDocument Load(string path) {
+        if (path == null || path == "") {
+            throw new ArgumentException("XML file path is empty");
+        }
+        if (File.Exists(path)) {
+            long sz = File.GetSize64(path);
+            if (sz < 0L || sz > XmlDocument.MaxFileBytes) {
+                throw new IOException("XML file exceeds size limit: " + path);
+            }
+        }
         return XmlDocument.Parse(File.ReadAllText(path));
     }
 
