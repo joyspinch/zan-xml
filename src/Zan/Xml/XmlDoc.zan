@@ -971,3 +971,7 @@ public class XmlDoc {
         return list;
     }
 }
+
+public delegate void XmlDocScopeAction(XmlDoc doc);
+
+public delegate T XmlDocScopeFunc<T>(XmlDoc doc);
