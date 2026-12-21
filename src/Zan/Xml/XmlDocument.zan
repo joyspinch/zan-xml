@@ -108,8 +108,20 @@ public class XmlDocument {
     private static string IndentSpaces = "                                ";
 
     // 紧凑序列化：保留全部节点（注释/CDATA/PI/声明），不引入
-    // 任何空白。
+    // 任何空白。当文档仍处于未变更的 Tape 态时直接零 DOM 序列化。
     public string ToXml() {
+        if (this._children == null && this._rootCache == null && this.tapeDoc != null) {
+            XmlDoc td = this.tapeDoc;
+            int cap = td.len + 64;
+            if (cap < 256) { cap = 256; }
+            StringBuilder sbTape = new StringBuilder(cap);
+            int c = td.firstDocChild;
+            while (c >= 0) {
+                XmlDocument.WriteTapeSlot(sbTape, td, c, 0, false);
+                c = td.slots[c].NextSibling;
+            }
+            return sbTape.ToString();
+        }
         StringBuilder sb = new StringBuilder(4096);
         for (int i = 0; i < children.Count; i = i + 1) {
             XmlDocument.WriteNode(sb, children[i], 0, false);
@@ -120,12 +132,160 @@ public class XmlDocument {
     // 缩进序列化（2 空格/层）：纯空白文本节点略去；唯一非空
     // 文本子节点的元素行内输出。同样可被 Parse 无损读回。
     public string ToPrettyXml() {
+        if (this._children == null && this._rootCache == null && this.tapeDoc != null) {
+            XmlDoc td = this.tapeDoc;
+            int cap = td.len + 256;
+            if (cap < 256) { cap = 256; }
+            StringBuilder sbTape = new StringBuilder(cap);
+            int c = td.firstDocChild;
+            while (c >= 0) {
+                XmlDocument.WriteTapeSlot(sbTape, td, c, 0, true);
+                if (td.slots[c].Kind != 0) { sbTape.Append("\n"); }
+                c = td.slots[c].NextSibling;
+            }
+            return sbTape.ToString();
+        }
         StringBuilder sb = new StringBuilder(4096);
         for (int i = 0; i < children.Count; i = i + 1) {
             XmlDocument.WriteNode(sb, children[i], 0, true);
             if (children[i].kind != 0) { sb.Append("\n"); }
         }
         return sb.ToString();
+    }
+
+    // 零 DOM 物化 Tape 槽位直写核心（无任何 XmlNode / XmlAttribute / Substring 分配）。
+    internal static void WriteTapeSlot(StringBuilder sb, XmlDoc td, int slot, int depth, bool pretty) {
+        XmlTapeSlot s = td.slots[slot];
+        int kind = s.Kind;
+        nint srcPtr = (nint)td.src;
+        if (kind == 0 && depth > XmlDocument.MaxDepth) {
+            throw new XmlException("XML nesting too deep to serialize (cycle?)");
+        }
+        if (kind == 1) {
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) { XmlDocument.EscapeRunsSlice(sb, td.src, s.ValOff, s.ValLen, false); }
+            } else if (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count) {
+                XmlDocument.EscapeRuns(sb, td.escPool[s.ValLen], false);
+            }
+            return;
+        }
+        if (kind == 2) {
+            if (s.ValOff >= 0) {
+                sb.Append("<![CDATA[");
+                if (s.ValLen > 0) { sb.Append(new StringView(srcPtr + (nint)s.ValOff, s.ValLen)); }
+                sb.Append("]]>");
+            } else {
+                string cd = (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count) ? td.escPool[s.ValLen] : "";
+                XmlDocument.EmitCdata(sb, cd);
+            }
+            return;
+        }
+        if (kind == 3) {
+            sb.Append("<!--");
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) { sb.Append(new StringView(srcPtr + (nint)s.ValOff, s.ValLen)); }
+            } else if (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count) {
+                sb.Append(td.escPool[s.ValLen]);
+            }
+            sb.Append("-->");
+            return;
+        }
+        if (kind == 4) {
+            sb.Append("<?");
+            sb.Append(new StringView(srcPtr + (nint)s.NameOff, s.NameLen));
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) {
+                    sb.Append(" ");
+                    sb.Append(new StringView(srcPtr + (nint)s.ValOff, s.ValLen));
+                }
+            } else if (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count && td.escPool[s.ValLen].Length > 0) {
+                sb.Append(" ");
+                sb.Append(td.escPool[s.ValLen]);
+            }
+            sb.Append("?>");
+            return;
+        }
+        if (kind == 5) {
+            sb.Append("<?xml");
+            XmlDocument.WriteTapeAttrs(sb, td, s.FirstAttr);
+            sb.Append("?>");
+            return;
+        }
+        if (kind == 6) {
+            if (s.ValOff >= 0 && s.ValLen > 0) {
+                sb.Append(new StringView(srcPtr + (nint)s.ValOff, s.ValLen));
+            } else if (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count) {
+                sb.Append(td.escPool[s.ValLen]);
+            }
+            return;
+        }
+        XmlDocument.Indent(sb, depth, pretty);
+        sb.Append("<");
+        sb.Append(new StringView(srcPtr + (nint)s.NameOff, s.NameLen));
+        XmlDocument.WriteTapeAttrs(sb, td, s.FirstAttr);
+        if (s.ChildCount == 0) {
+            sb.Append("/>");
+            XmlDocument.Newline(sb, pretty);
+            return;
+        }
+        sb.Append(">");
+        int fc = s.FirstChild;
+        if (pretty && s.ChildCount == 1 && fc >= 0
+            && (td.slots[fc].Kind == 1 || td.slots[fc].Kind == 2)
+            && XmlDocument.TapeSlotHasNonSpace(td, fc)) {
+            XmlDocument.WriteTapeSlot(sb, td, fc, depth + 1, pretty);
+            sb.Append("</");
+            sb.Append(new StringView(srcPtr + (nint)s.NameOff, s.NameLen));
+            sb.Append(">");
+            XmlDocument.Newline(sb, pretty);
+            return;
+        }
+        XmlDocument.Newline(sb, pretty);
+        int ch = fc;
+        while (ch >= 0) {
+            if (!(pretty && td.slots[ch].Kind == 1 && !XmlDocument.TapeSlotHasNonSpace(td, ch))) {
+                XmlDocument.WriteTapeSlot(sb, td, ch, depth + 1, pretty);
+            }
+            ch = td.slots[ch].NextSibling;
+        }
+        XmlDocument.Indent(sb, depth, pretty);
+        sb.Append("</");
+        sb.Append(new StringView(srcPtr + (nint)s.NameOff, s.NameLen));
+        sb.Append(">");
+        XmlDocument.Newline(sb, pretty);
+    }
+
+    private static void WriteTapeAttrs(StringBuilder sb, XmlDoc td, int cur) {
+        nint srcPtr = (nint)td.src;
+        while (cur >= 0) {
+            XmlTapeAttr a = td.attrs[cur];
+            sb.Append(" ");
+            sb.Append(new StringView(srcPtr + (nint)a.NameOff, a.NameLen));
+            sb.Append("=\"");
+            if (a.ValOff >= 0) {
+                if (a.ValLen > 0) { XmlDocument.EscapeRunsSlice(sb, td.src, a.ValOff, a.ValLen, true); }
+            } else if (td.escPool != null && a.ValLen >= 0 && a.ValLen < td.escPool.Count) {
+                XmlDocument.EscapeRuns(sb, td.escPool[a.ValLen], true);
+            }
+            sb.Append("\"");
+            cur = a.NextAttr;
+        }
+    }
+
+    private static bool TapeSlotHasNonSpace(XmlDoc td, int slot) {
+        XmlTapeSlot s = td.slots[slot];
+        if (s.ValOff >= 0) {
+            int end = s.ValOff + s.ValLen;
+            for (int i = s.ValOff; i < end; i = i + 1) {
+                int c = td.src[i] & 255;
+                if (c != 32 && (c < 9 || c > 13)) { return true; }
+            }
+            return false;
+        }
+        if (td.escPool != null && s.ValLen >= 0 && s.ValLen < td.escPool.Count) {
+            return XmlDocument.HasNonSpace(td.escPool[s.ValLen]);
+        }
+        return false;
     }
 
     // 以紧凑形式写文件（UTF-8）。
@@ -309,16 +469,20 @@ public class XmlDocument {
 
     public static void EscapeRuns(StringBuilder sb, string t, bool isAttr) {
         if (sb == null || t == null || t.Length == 0) { return; }
-        int n = t.Length;
+        XmlDocument.EscapeRunsSlice(sb, t, 0, t.Length, isAttr);
+    }
+
+    internal static void EscapeRunsSlice(StringBuilder sb, string t, int offset, int count, bool isAttr) {
+        if (sb == null || t == null || count <= 0) { return; }
         nint tp = (nint)t;
-        if (n >= 16 && !XmlScan.HasByteUnder64(t, n)) {
-            sb.Append(t);
+        if (count >= 16 && !XmlScan.HasByteUnder64Range(t, offset, count)) {
+            sb.Append(new StringView(tp + (nint)offset, count));
             return;
         }
-        Span<byte> buf = new Span<byte>(tp, n);
-        int from = 0;
-        for (int i = 0; i < n; i = i + 1) {
-            int c = buf[i] & 255;
+        int end = offset + count;
+        int from = offset;
+        for (int i = offset; i < end; i = i + 1) {
+            int c = t[i] & 255;
             // 所有需转义字符（\t,\n,\r,",&,',<,>）与非法 C0 控制符均 <= 62，单分支跳过全部字母与 UTF-8 字节。
             if (c > 62) { continue; }
             if (c < 32 && c != 9 && c != 10 && c != 13) {
@@ -341,22 +505,14 @@ public class XmlDocument {
                 from = i + 1;
             }
         }
-        if (from == 0) {
-            sb.Append(t);
-        } else if (from < n) {
-            sb.Append(new StringView(tp + (nint)from, n - from));
+        if (from < end) {
+            sb.Append(new StringView(tp + (nint)from, end - from));
         }
     }
 
     public static bool HasIllegalXmlControl(string s) {
         if (s == null || s.Length == 0) { return false; }
-        int n = s.Length;
-        Span<byte> buf = new Span<byte>((nint)s, n);
-        for (int i = 0; i < n; i = i + 1) {
-            int c = buf[i] & 255;
-            if (c < 32 && c != 9 && c != 10 && c != 13) { return true; }
-        }
-        return false;
+        return XmlScan.FindIllegalControlByte(s, s.Length) >= 0;
     }
 
     public static bool IsValidXmlName(string name) {

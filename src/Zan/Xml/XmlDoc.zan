@@ -375,7 +375,7 @@ public class XmlDoc {
                     textEnd = fastEnd;
                     pos = fastEnd;
                     int rb = Buffer.IndexOf(doc.src, start, textEnd - start, (byte)93);
-                    if (rb >= 0 && XmlDoc.FindBytes3(buf, rb, textEnd, 93, 93, 62) >= 0) {
+                    if (rb >= 0 && XmlDoc.FindBytes3(doc.src, rb, textEnd, 93, 93, 62) >= 0) {
                         XmlDoc.FailAt(bp, len, rb, "illegal ']]>' sequence in text content");
                     }
                     tSlot = doc.AllocSlot(1);
@@ -386,7 +386,7 @@ public class XmlDoc {
                     textEnd = hit < 0 ? len : hit;
                     pos = textEnd;
                     int rb = Buffer.IndexOf(doc.src, start, textEnd - start, (byte)93);
-                    if (rb >= 0 && XmlDoc.FindBytes3(buf, rb, textEnd, 93, 93, 62) >= 0) {
+                    if (rb >= 0 && XmlDoc.FindBytes3(doc.src, rb, textEnd, 93, 93, 62) >= 0) {
                         XmlDoc.FailAt(bp, len, rb, "illegal ']]>' sequence in text content");
                     }
                     int escIdx = doc.DecodeEscapedSlice(bp, buf, len, start, textEnd - start, sc);
@@ -446,9 +446,9 @@ public class XmlDoc {
             if (next == 33) {
                 if (pos + 4 <= len && (buf[pos + 2] & 255) == 45 && (buf[pos + 3] & 255) == 45) {
                     int cs = pos + 4;
-                    int hit = XmlDoc.FindBytes3(buf, cs, len, 45, 45, 62);
+                    int hit = XmlDoc.FindBytes3(doc.src, cs, len, 45, 45, 62);
                     if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated comment"); }
-                    XmlDoc.ValidateCommentBytes(bp, buf, len, cs, hit);
+                    XmlDoc.ValidateCommentBytes(bp, doc.src, buf, len, cs, hit);
                     int cSlot = doc.AllocSlot(3);
                     doc.slots[cSlot].ValOff = cs;
                     doc.slots[cSlot].ValLen = hit - cs;
@@ -458,12 +458,10 @@ public class XmlDoc {
                 }
                 if (pos + 9 <= len && Buffer.SequenceEqual(doc.src, pos, "<![CDATA[", 0, 9)) {
                     int ds = pos + 9;
-                    int hit = XmlDoc.FindBytes3(buf, ds, len, 93, 93, 62);
+                    int hit = XmlDoc.FindBytes3(doc.src, ds, len, 93, 93, 62);
                     if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated CDATA section"); }
-                    for (int ci = ds; ci < hit; ci = ci + 1) {
-                        int cc = buf[ci] & 255;
-                        if (cc < 32 && cc != 9 && cc != 10 && cc != 13) { XmlDoc.FailAt(bp, len, ci, "illegal XML control character"); }
-                    }
+                    int badCtrl = XmlScan.FindIllegalControlByteRange(doc.src, ds, hit - ds);
+                    if (badCtrl >= 0) { XmlDoc.FailAt(bp, len, badCtrl, "illegal XML control character"); }
                     int dSlot = doc.AllocSlot(2);
                     doc.slots[dSlot].ValOff = ds;
                     doc.slots[dSlot].ValLen = hit - ds;
@@ -515,12 +513,10 @@ public class XmlDoc {
                 doc.slots[piSlot].NameLen = tEnd - tStart;
                 pos = XmlDoc.SkipWs(buf, tEnd, len);
                 int bStart = pos;
-                int hit = XmlDoc.FindBytes2(buf, bStart, len, 63, 62);
+                int hit = XmlDoc.FindBytes2(doc.src, bStart, len, 63, 62);
                 if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated processing instruction"); }
-                for (int ci = bStart; ci < hit; ci = ci + 1) {
-                    int cc = buf[ci] & 255;
-                    if (cc < 32 && cc != 9 && cc != 10 && cc != 13) { XmlDoc.FailAt(bp, len, ci, "illegal XML control character"); }
-                }
+                int badPiCtrl = XmlScan.FindIllegalControlByteRange(doc.src, bStart, hit - bStart);
+                if (badPiCtrl >= 0) { XmlDoc.FailAt(bp, len, badPiCtrl, "illegal XML control character"); }
                 doc.slots[piSlot].ValOff = bStart;
                 doc.slots[piSlot].ValLen = hit - bStart;
                 doc.LinkChild(depth > 0 ? frames[depth - 1] : -1, piSlot);
@@ -665,32 +661,52 @@ public class XmlDoc {
         return pos;
     }
 
-    private static int FindBytes2(Span<byte> buf, int pos, int len, int b0, int b1) {
+    private static int FindBytes2(string src, int pos, int len, int b0, int b1) {
+        int limit = len - 1;
         int i = pos;
-        while (i + 1 < len) {
-            if ((buf[i] & 255) == b0 && (buf[i + 1] & 255) == b1) { return i; }
-            i = i + 1;
+        byte anchor = (byte)b0;
+        while (i < limit) {
+            int hit = Buffer.IndexOf(src, i, limit - i, anchor);
+            if (hit < 0) { return -1; }
+            if ((src[hit + 1] & 255) == b1) { return hit; }
+            i = hit + 1;
         }
         return -1;
     }
 
-    private static int FindBytes3(Span<byte> buf, int pos, int len, int b0, int b1, int b2) {
+    private static int FindBytes3(string src, int pos, int len, int b0, int b1, int b2) {
+        int limit = len - 2;
         int i = pos;
-        while (i + 2 < len) {
-            if ((buf[i] & 255) == b0 && (buf[i + 1] & 255) == b1 && (buf[i + 2] & 255) == b2) { return i; }
-            i = i + 1;
+        byte anchor = (byte)b0;
+        while (i < limit) {
+            int hit = Buffer.IndexOf(src, i, limit - i, anchor);
+            if (hit < 0) { return -1; }
+            if ((src[hit + 1] & 255) == b1 && (src[hit + 2] & 255) == b2) { return hit; }
+            i = hit + 1;
         }
         return -1;
     }
 
-    private static void ValidateCommentBytes(nint bp, Span<byte> buf, int len, int cs, int hit) {
+    private static void ValidateCommentBytes(nint bp, string src, Span<byte> buf, int len, int cs, int hit) {
         if (hit > cs && (buf[hit - 1] & 255) == 45) {
             XmlDoc.FailAt(bp, len, hit - 1, "invalid '--' inside XML comment");
         }
-        for (int ci = cs; ci < hit; ci = ci + 1) {
-            int cc = buf[ci] & 255;
-            if (cc < 32 && cc != 9 && cc != 10 && cc != 13) { XmlDoc.FailAt(bp, len, ci, "illegal XML control character"); }
-            if (cc == 45 && ci + 1 < hit && (buf[ci + 1] & 255) == 45) { XmlDoc.FailAt(bp, len, ci, "invalid '--' inside XML comment"); }
+        int badCtrl = XmlScan.FindIllegalControlByteRange(src, cs, hit - cs);
+        int dash = cs;
+        while (dash + 1 < hit) {
+            int dHit = Buffer.IndexOf(src, dash, hit - 1 - dash, (byte)45);
+            if (dHit < 0) { break; }
+            if ((src[dHit + 1] & 255) == 45) {
+                int firstErr = (badCtrl >= 0 && badCtrl < dHit) ? badCtrl : dHit;
+                if (firstErr == badCtrl) {
+                    XmlDoc.FailAt(bp, len, badCtrl, "illegal XML control character");
+                }
+                XmlDoc.FailAt(bp, len, dHit, "invalid '--' inside XML comment");
+            }
+            dash = dHit + 1;
+        }
+        if (badCtrl >= 0) {
+            XmlDoc.FailAt(bp, len, badCtrl, "illegal XML control character");
         }
     }
 

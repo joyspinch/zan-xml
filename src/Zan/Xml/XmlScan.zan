@@ -87,13 +87,18 @@ internal class XmlScan {
 
     // SIMD 检查原始 XML 字节中是否含有非法 C0 控制字符（返回首个非法位置，全部合法返回 -1）。
     internal static int FindIllegalControlByte(string s, int len) {
-        if (len <= 0) { return -1; }
+        return XmlScan.FindIllegalControlByteRange(s, 0, len);
+    }
+
+    internal static int FindIllegalControlByteRange(string s, int offset, int count) {
+        if (count <= 0) { return -1; }
         nint addr = (nint)s;
-        int i = 0;
-        if (len >= 16) {
+        int i = offset;
+        int end = offset + count;
+        if (count >= 16) {
             Vector128 maskE0 = Vector128.Create((byte)0xE0);
             Vector128 zero = Vector128.Zero;
-            while (len - i >= 16) {
+            while (end - i >= 16) {
                 Vector128 chunk = Vector128.Load(addr + (nint)i);
                 Vector128 matched = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
                 ulong lo = (ulong)matched.Low & 0x8080808080808080UL;
@@ -113,7 +118,7 @@ internal class XmlScan {
                 i = i + 16;
             }
         }
-        while (i < len) {
+        while (i < end) {
             int c = s[i] & 255;
             if (c < 32 && c != 9 && c != 10 && c != 13) { return i; }
             i = i + 1;
@@ -123,20 +128,25 @@ internal class XmlScan {
 
     // 序列化快路径检查：所有字节均 >= 64（不含 <= 62 的 XML 转义字符与控制符）返回 false。
     internal static bool HasByteUnder64(string s, int len) {
-        if (len <= 0) { return false; }
+        return XmlScan.HasByteUnder64Range(s, 0, len);
+    }
+
+    internal static bool HasByteUnder64Range(string s, int offset, int count) {
+        if (count <= 0) { return false; }
         nint addr = (nint)s;
-        int pos = 0;
-        if (len >= 16) {
+        int pos = offset;
+        int end = offset + count;
+        if (count >= 16) {
             Vector128 maskC0 = Vector128.Create((byte)0xC0);
             Vector128 zero = Vector128.Zero;
-            while (len - pos >= 16) {
+            while (end - pos >= 16) {
                 Vector128 chunk = Vector128.Load(addr + (nint)pos);
                 Vector128 matched = Vector128.Equals(Vector128.And(chunk, maskC0), zero);
                 if (matched.Low != 0L || matched.High != 0L) { return true; }
                 pos = pos + 16;
             }
         }
-        while (pos < len) {
+        while (pos < end) {
             if ((s[pos] & 255) < 64) { return true; }
             pos = pos + 1;
         }
