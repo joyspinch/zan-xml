@@ -15,9 +15,14 @@ public class XmlNode {
             }
             return this._name;
         }
-        set { this._name = value; }
+        set {
+            this._name = value;
+            this._localName = null;
+            this._nameMutated = true;
+        }
     }
     internal string _name;
+    internal string _localName;
     // 文本与 CDATA 的内容；注释与 PI 的正文；DOCTYPE 的原文。
     public string text {
         get {
@@ -26,7 +31,10 @@ public class XmlNode {
             }
             return this._text;
         }
-        set { this._text = value; }
+        set {
+            this._text = value;
+            this._textMutated = true;
+        }
     }
     internal string _text;
     // 元素属性（其余类别为 null；Tape 模式下按需懒物化）。
@@ -57,6 +65,8 @@ public class XmlNode {
     internal int tapeSlot;
     internal bool _attrsLoaded;
     internal bool _childrenLoaded;
+    internal bool _nameMutated;
+    internal bool _textMutated;
 
     internal static XmlNode FromTapeSlot(XmlDoc doc, int slot) {
         XmlNode n = new XmlNode();
@@ -210,9 +220,38 @@ public class XmlNode {
         return v;
     }
 
-    // 本地名：原样名字里最后一个 ':' 之后的部分；无前缀时原样返回。
+    // 零物化判定节点全部属性是否均属于给定名称/本地名列表（或 xmlns* 命名空间声明）。
+    public bool AllAttrsModeled(string[] modeled, bool ignoreXmlns) {
+        if (!this._attrsLoaded && this.tapeDoc != null) {
+            return this.tapeDoc.AllAttrsModeled(this.tapeSlot, modeled, ignoreXmlns);
+        }
+        if (this._attrs == null || this._attrs.Count == 0) { return true; }
+        int ac = this._attrs.Count;
+        int mLen = modeled != null ? modeled.Length : 0;
+        for (int i = 0; i < ac; i = i + 1) {
+            string name = this._attrs[i].name;
+            bool ok = false;
+            for (int k = 0; k < mLen; k = k + 1) {
+                string mk = modeled[k];
+                if (mk == name || XmlNode.MatchesLocal(name, mk)) { ok = true; break; }
+            }
+            if (!ok && ignoreXmlns && name != null && name.StartsWith("xmlns")) { ok = true; }
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    // 本地名：原样名字里最后一个 ':' 之后的部分；无前缀时原样返回（Tape 节点免整名物化并缓存）。
     public string LocalName() {
-        return XmlNode.LocalNameOf(name);
+        if (this._localName != null) { return this._localName; }
+        if (this._name == null && this.tapeDoc != null) {
+            string ln = this.tapeDoc.SlotLocalNamePublic(this.tapeSlot);
+            this._localName = ln;
+            return ln;
+        }
+        string computed = XmlNode.LocalNameOf(this.name);
+        this._localName = computed;
+        return computed;
     }
 
     // 限定名的本地名部分（最后一个 ':' 之后）；无 ':' 原样返回。
@@ -246,8 +285,13 @@ public class XmlNode {
     // 子节点按名匹配规则：先精确匹配原样名字；查询名不带 ':'
     // 时再回退零分配本地名匹配。带前缀的查询只做精确匹配。
     public bool MatchesName(string want) {
+        if (want == null) { return false; }
+        if (this._name == null && this.tapeDoc != null) {
+            bool hasColon = Buffer.IndexOf(want, 0, want.Length, (byte)58) >= 0;
+            return this.tapeDoc.SlotMatchesNameOrLocal(this.tapeSlot, want, hasColon);
+        }
         if (name == want) { return true; }
-        if (want == null || Buffer.IndexOf(want, 0, want.Length, (byte)58) >= 0) { return false; }
+        if (Buffer.IndexOf(want, 0, want.Length, (byte)58) >= 0) { return false; }
         return XmlNode.MatchesLocal(name, want);
     }
 
@@ -265,30 +309,57 @@ public class XmlNode {
             }
             return null;
         }
-        if (children == null) { return null; }
+        List<XmlNode> chs = this.children;
+        if (chs == null) { return null; }
         bool hasColon = Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0;
         XmlNode local = null;
-        for (int i = 0; i < children.Count; i++) {
-            XmlNode c = children[i];
+        int cnt = chs.Count;
+        for (int i = 0; i < cnt; i++) {
+            XmlNode c = chs[i];
             if (c.kind != 0) { continue; }
-            if (c.name == name) { return c; }
-            if (local == null && !hasColon && XmlNode.MatchesLocal(c.name, name)) { local = c; }
+            if (c._name == null && c.tapeDoc != null) {
+                if (c.tapeDoc.NameEquals(c.tapeSlot, name)) { return c; }
+                if (local == null && !hasColon && c.tapeDoc.SlotMatchesLocalOnly(c.tapeSlot, name)) { local = c; }
+            } else {
+                if (c.name == name) { return c; }
+                if (local == null && !hasColon && XmlNode.MatchesLocal(c.name, name)) { local = c; }
+            }
         }
         return local;
     }
 
     // 全部按 MatchesName 命中的子元素（按文档顺序）。
     public List<XmlNode> Elements(string name) {
-        List<XmlNode> outList = new List<XmlNode>();
-        if (children == null || name == null) { return outList; }
+        if (name == null) { return new List<XmlNode>(); }
         bool hasColon = Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0;
-        int n = children.Count;
-        for (int i = 0; i < n; i = i + 1) {
-            XmlNode c = children[i];
-            if (c.kind == 0) {
-                if (c.name == name || (!hasColon && XmlNode.MatchesLocal(c.name, name))) {
-                    outList.Add(c);
+        if (!this._childrenLoaded && this.tapeDoc != null) {
+            int hits = this.tapeDoc.CountElementsMatching(this.tapeSlot, name, hasColon);
+            if (hits == 0) { return new List<XmlNode>(); }
+            List<XmlNode> loaded = this.children;
+            List<XmlNode> matched = new List<XmlNode>(hits);
+            int ln = loaded.Count;
+            for (int i = 0; i < ln; i = i + 1) {
+                XmlNode c = loaded[i];
+                if (c.kind == 0 && c.tapeDoc != null && c.tapeDoc.SlotMatchesNameOrLocal(c.tapeSlot, name, hasColon)) {
+                    matched.Add(c);
                 }
+            }
+            return matched;
+        }
+        List<XmlNode> chs = this.children;
+        if (chs == null) { return new List<XmlNode>(); }
+        int n = chs.Count;
+        List<XmlNode> outList = new List<XmlNode>();
+        for (int i = 0; i < n; i = i + 1) {
+            XmlNode c = chs[i];
+            if (c.kind == 0) {
+                bool ok;
+                if (c._name == null && c.tapeDoc != null) {
+                    ok = c.tapeDoc.SlotMatchesNameOrLocal(c.tapeSlot, name, hasColon);
+                } else {
+                    ok = c.name == name || (!hasColon && XmlNode.MatchesLocal(c.name, name));
+                }
+                if (ok) { outList.Add(c); }
             }
         }
         return outList;
@@ -296,10 +367,15 @@ public class XmlNode {
 
     // 子元素列表（跳过文本/注释等，按文档顺序；不含孙辈）。
     public List<XmlNode> ElementChildren() {
-        List<XmlNode> outList = new List<XmlNode>();
-        if (children == null) { return outList; }
-        for (int i = 0; i < children.Count; i = i + 1) {
-            if (children[i].kind == 0) { outList.Add(children[i]); }
+        if (!this._childrenLoaded && this.tapeDoc != null && this.tapeDoc.ChildCount(this.tapeSlot) == 0) {
+            return new List<XmlNode>();
+        }
+        List<XmlNode> chs = this.children;
+        if (chs == null || chs.Count == 0) { return new List<XmlNode>(); }
+        int n = chs.Count;
+        List<XmlNode> outList = new List<XmlNode>(n);
+        for (int i = 0; i < n; i = i + 1) {
+            if (chs[i].kind == 0) { outList.Add(chs[i]); }
         }
         return outList;
     }

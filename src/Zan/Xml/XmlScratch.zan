@@ -18,6 +18,8 @@ public class XmlScratch {
     internal bool Leased;
     internal XmlScratch Next;
     internal XmlDoc ScratchDoc;
+    internal string[] NamePool;
+    internal string[] ValPool;
 
     public XmlScratch() {
         this.Buf = new byte[65536 + 32];
@@ -28,6 +30,8 @@ public class XmlScratch {
         this.Leased = false;
         this.Next = null;
         this.ScratchDoc = null;
+        this.NamePool = new string[128];
+        this.ValPool = new string[128];
     }
 
     public void EnsureCapacity(int len, int slotCap, int attrCap) {

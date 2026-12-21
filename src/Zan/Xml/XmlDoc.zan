@@ -20,6 +20,9 @@ public class XmlDoc {
     internal int rootElement;
     internal int firstDocChild;
     internal int lastDocChild;
+    internal string[] namePool;
+    internal string[] valPool;
+    internal bool poolDirty;
 
     private static ThreadLocal<XmlScratch> scratchPool = new ThreadLocal<XmlScratch>(() => new XmlScratch());
 
@@ -36,6 +39,9 @@ public class XmlDoc {
         this.rootElement = -1;
         this.firstDocChild = -1;
         this.lastDocChild = -1;
+        this.namePool = null;
+        this.valPool = null;
+        this.poolDirty = false;
     }
 
     internal static XmlScratch RentScratch() {
@@ -122,6 +128,9 @@ public class XmlDoc {
         doc.len = len;
         doc.slots = sc.Slots;
         doc.attrs = sc.Attrs;
+        doc.namePool = sc.NamePool;
+        doc.valPool = sc.ValPool;
+        doc.poolDirty = false;
         doc.slotCount = 0;
         doc.attrCount = 0;
         doc.rootElement = -1;
@@ -139,6 +148,17 @@ public class XmlDoc {
     private static void ReleaseScratch(XmlScratch sc) {
         XmlDoc doc = sc.ScratchDoc;
         if (doc != null) {
+            if (doc.poolDirty) {
+                string[] np = sc.NamePool;
+                string[] vp = sc.ValPool;
+                for (int i = 0; i < 128; i = i + 1) {
+                    np[i] = null;
+                    vp[i] = null;
+                }
+                doc.poolDirty = false;
+            }
+            doc.namePool = null;
+            doc.valPool = null;
             doc.src = "";
             doc.ownedBuf = null;
             doc.bufPtr = (nint)0;
@@ -753,16 +773,61 @@ public class XmlDoc {
         return this.slots[at].Kind;
     }
 
+    internal string InternNameSlice(int off, int len) {
+        if (len <= 0) { return ""; }
+        if (len > 40) { return this.src.Substring(off, len); }
+        string[] pool = this.namePool;
+        if (pool == null) {
+            pool = new string[128];
+            this.namePool = pool;
+        }
+        string s = this.src;
+        int h = ((s[off] & 255) * 131) ^ ((s[off + len - 1] & 255) * 37) ^ ((s[off + (len >> 1)] & 255) * 17) ^ (len * 7);
+        int slot = (h ^ (h >> 7)) & 127;
+        string cached = pool[slot];
+        if (cached != null && cached.Length == len && Buffer.SequenceEqual(s, off, cached, 0, len)) {
+            return cached;
+        }
+        string created = s.Substring(off, len);
+        pool[slot] = created;
+        this.poolDirty = true;
+        return created;
+    }
+
+    internal string InternValSlice(int off, int len) {
+        if (len <= 0) { return ""; }
+        if (len > 20) { return this.src.Substring(off, len); }
+        string[] pool = this.valPool;
+        if (pool == null) {
+            pool = new string[128];
+            this.valPool = pool;
+        }
+        string s = this.src;
+        int h = ((s[off] & 255) * 131) ^ ((s[off + len - 1] & 255) * 37) ^ ((s[off + (len >> 1)] & 255) * 17) ^ (len * 7);
+        int slot = (h ^ (h >> 7)) & 127;
+        string cached = pool[slot];
+        if (cached != null && cached.Length == len && Buffer.SequenceEqual(s, off, cached, 0, len)) {
+            return cached;
+        }
+        string created = s.Substring(off, len);
+        pool[slot] = created;
+        this.poolDirty = true;
+        return created;
+    }
+
     public string NameAt(int at) {
         if (at < 0 || at >= this.slotCount || this.slots[at].NameOff < 0 || this.slots[at].NameLen <= 0) { return ""; }
-        return this.src.Substring(this.slots[at].NameOff, this.slots[at].NameLen);
+        return this.InternNameSlice(this.slots[at].NameOff, this.slots[at].NameLen);
     }
 
     public bool NameEquals(int at, string name) {
-        if (at < 0 || at >= this.slotCount || name == null || this.slots[at].NameOff < 0) { return false; }
+        if (at < 0 || at >= this.slotCount || name == null) { return false; }
+        int no = this.slots[at].NameOff;
+        if (no < 0) { return false; }
         int nl = name.Length;
         if (this.slots[at].NameLen != nl) { return false; }
-        return nl == 0 || Buffer.SequenceEqual(this.src, this.slots[at].NameOff, name, 0, nl);
+        if (nl == 0) { return true; }
+        return (this.src[no] == name[0]) && (nl == 1 || Buffer.SequenceEqual(this.src, no, name, 0, nl));
     }
 
     private string SlotText(int at) {
@@ -804,12 +869,7 @@ public class XmlDoc {
         while (cur >= 0) {
             if (this.attrs[cur].NameLen == nl
                 && (nl == 0 || Buffer.SequenceEqual(this.src, this.attrs[cur].NameOff, name, 0, nl))) {
-                int vo = this.attrs[cur].ValOff;
-                int vl = this.attrs[cur].ValLen;
-                if (vo < 0) {
-                    return (this.escPool != null && vl >= 0 && vl < this.escPool.Count) ? this.escPool[vl] : "";
-                }
-                return vl <= 0 ? "" : this.src.Substring(vo, vl);
+                return this.AttrValAt(cur);
             }
             cur = this.attrs[cur].NextAttr;
         }
@@ -847,7 +907,64 @@ public class XmlDoc {
 
     internal string SlotNamePublic(int at) {
         if (at < 0 || at >= this.slotCount || this.slots[at].NameOff < 0 || this.slots[at].NameLen <= 0) { return ""; }
-        return this.src.Substring(this.slots[at].NameOff, this.slots[at].NameLen);
+        return this.InternNameSlice(this.slots[at].NameOff, this.slots[at].NameLen);
+    }
+
+    internal string SlotLocalNamePublic(int at) {
+        if (at < 0 || at >= this.slotCount) { return ""; }
+        int no = this.slots[at].NameOff;
+        int nl = this.slots[at].NameLen;
+        if (no < 0 || nl <= 0) { return ""; }
+        int end = no + nl;
+        for (int i = end - 1; i >= no; i = i - 1) {
+            if ((this.src[i] & 255) == 58) {
+                int lo = i + 1;
+                return this.InternNameSlice(lo, end - lo);
+            }
+        }
+        return this.InternNameSlice(no, nl);
+    }
+
+    internal bool SlotMatchesLocalOnly(int at, string want) {
+        int no = this.slots[at].NameOff;
+        int nl = this.slots[at].NameLen;
+        int wl = want.Length;
+        if (no < 0 || nl <= wl) { return false; }
+        int start = nl - wl;
+        if ((this.src[no + start - 1] & 255) != 58) { return false; }
+        if (wl == 0) { return true; }
+        return (this.src[no + start] == want[0]) && (wl == 1 || Buffer.SequenceEqual(this.src, no + start, want, 0, wl));
+    }
+
+    internal bool SlotMatchesNameOrLocal(int at, string want, bool wantHasColon) {
+        int no = this.slots[at].NameOff;
+        int nl = this.slots[at].NameLen;
+        if (no < 0) { return false; }
+        int wl = want.Length;
+        if (nl == wl) {
+            if (wl == 0) { return true; }
+            return (this.src[no] == want[0]) && (wl == 1 || Buffer.SequenceEqual(this.src, no, want, 0, wl));
+        }
+        if (!wantHasColon && nl > wl) {
+            int start = nl - wl;
+            if ((this.src[no + start - 1] & 255) != 58) { return false; }
+            if (wl == 0) { return true; }
+            return (this.src[no + start] == want[0]) && (wl == 1 || Buffer.SequenceEqual(this.src, no + start, want, 0, wl));
+        }
+        return false;
+    }
+
+    internal int CountElementsMatching(int at, string want, bool wantHasColon) {
+        if (at < 0 || at >= this.slotCount) { return 0; }
+        int hits = 0;
+        int c = this.slots[at].FirstChild;
+        while (c >= 0) {
+            if (this.slots[c].Kind == 0 && this.SlotMatchesNameOrLocal(c, want, wantHasColon)) {
+                hits = hits + 1;
+            }
+            c = this.slots[c].NextSibling;
+        }
+        return hits;
     }
 
     internal string SlotTextPublic(int at) {
@@ -860,55 +977,103 @@ public class XmlDoc {
         if (vo < 0) {
             return (this.escPool != null && vl >= 0 && vl < this.escPool.Count) ? this.escPool[vl] : "";
         }
-        return vl <= 0 ? "" : this.src.Substring(vo, vl);
+        return this.InternValSlice(vo, vl);
+    }
+
+    // 零分配判定元素所有属性是否皆在 modeled 名单内（或为 xmlns* 声明），用于避免无额外属性时物化 List<XmlAttribute>。
+    public bool AllAttrsModeled(int at, string[] modeled, bool ignoreXmlns) {
+        if (at < 0 || at >= this.slotCount) { return true; }
+        int cur = this.slots[at].FirstAttr;
+        if (cur < 0) { return true; }
+        string s = this.src;
+        int mLen = modeled != null ? modeled.Length : 0;
+        while (cur >= 0) {
+            int ao = this.attrs[cur].NameOff;
+            int al = this.attrs[cur].NameLen;
+            bool matched = false;
+            for (int k = 0; k < mLen; k = k + 1) {
+                string mk = modeled[k];
+                int ml = mk.Length;
+                if (al == ml) {
+                    if (ml == 0 || ((s[ao] == mk[0]) && (ml == 1 || Buffer.SequenceEqual(s, ao, mk, 0, ml)))) {
+                        matched = true;
+                        break;
+                    }
+                } else if (al > ml) {
+                    int start = al - ml;
+                    if ((s[ao + start - 1] & 255) == 58
+                        && (ml == 0 || ((s[ao + start] == mk[0]) && (ml == 1 || Buffer.SequenceEqual(s, ao + start, mk, 0, ml))))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                if (ignoreXmlns && al >= 5 && (s[ao] & 255) == 120 && (s[ao + 1] & 255) == 109
+                    && (s[ao + 2] & 255) == 108 && (s[ao + 3] & 255) == 110 && (s[ao + 4] & 255) == 115) {
+                    matched = true;
+                }
+            }
+            if (!matched) { return false; }
+            cur = this.attrs[cur].NextAttr;
+        }
+        return true;
     }
 
     // 与 XmlNode.Attr 一致，缺失返回 null。
     public string AttrOrLocal(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return null; }
-        string exact = this.Attr(at, name);
-        if (exact != null) { return exact; }
-        if (Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0) { return null; }
         int nl = name.Length;
+        bool checkLocal = nl == 0 || Buffer.IndexOf(name, 0, nl, (byte)58) < 0;
+        int localHit = -1;
+        string s = this.src;
         int cur = this.slots[at].FirstAttr;
         while (cur >= 0) {
             int al = this.attrs[cur].NameLen;
-            if (al > nl) {
-                int start = al - nl;
-                int ao = this.attrs[cur].NameOff;
-                if ((this.src[ao + start - 1] & 255) == 58
-                    && (nl == 0 || Buffer.SequenceEqual(this.src, ao + start, name, 0, nl))) {
+            int ao = this.attrs[cur].NameOff;
+            if (al == nl) {
+                if (nl == 0 || ((s[ao] == name[0]) && (nl == 1 || Buffer.SequenceEqual(s, ao, name, 0, nl)))) {
                     return this.AttrValAt(cur);
+                }
+            } else if (localHit < 0 && checkLocal && al > nl) {
+                int start = al - nl;
+                if ((s[ao + start - 1] & 255) == 58
+                    && (nl == 0 || ((s[ao + start] == name[0]) && (nl == 1 || Buffer.SequenceEqual(s, ao + start, name, 0, nl))))) {
+                    localHit = cur;
                 }
             }
             cur = this.attrs[cur].NextAttr;
         }
-        return null;
+        return localHit >= 0 ? this.AttrValAt(localHit) : null;
     }
 
-    // 与 XmlNode.Element 一致，优先精确名称，无前缀查询再匹配本地名。
+    // 与 XmlNode.Element 一致，单遍扫描优先精确名称，无前缀查询再回退首个本地名命中。
     public int ElementOrLocal(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return -1; }
-        int exact = this.Element(at, name);
-        if (exact >= 0) { return exact; }
-        if (Buffer.IndexOf(name, 0, name.Length, (byte)58) >= 0) { return -1; }
         int nl = name.Length;
+        bool checkLocal = nl == 0 || Buffer.IndexOf(name, 0, nl, (byte)58) < 0;
+        int localHit = -1;
+        string s = this.src;
         int c = this.slots[at].FirstChild;
         while (c >= 0) {
             if (this.slots[c].Kind == 0) {
                 int cl = this.slots[c].NameLen;
-                if (cl > nl) {
-                    int start = cl - nl;
-                    int co = this.slots[c].NameOff;
-                    if ((this.src[co + start - 1] & 255) == 58
-                        && (nl == 0 || Buffer.SequenceEqual(this.src, co + start, name, 0, nl))) {
+                int co = this.slots[c].NameOff;
+                if (cl == nl) {
+                    if (nl == 0 || ((s[co] == name[0]) && (nl == 1 || Buffer.SequenceEqual(s, co, name, 0, nl)))) {
                         return c;
+                    }
+                } else if (localHit < 0 && checkLocal && cl > nl) {
+                    int start = cl - nl;
+                    if ((s[co + start - 1] & 255) == 58
+                        && (nl == 0 || ((s[co + start] == name[0]) && (nl == 1 || Buffer.SequenceEqual(s, co + start, name, 0, nl))))) {
+                        localHit = c;
                     }
                 }
             }
             c = this.slots[c].NextSibling;
         }
-        return -1;
+        return localHit;
     }
 
     // 包含后代元素的文本与 CDATA，与 XmlNode.InnerText 使用同一深度上限。
@@ -952,7 +1117,7 @@ public class XmlDoc {
         int cur = this.slots[at].FirstAttr;
         while (cur >= 0) {
             XmlAttribute a = new XmlAttribute();
-            a.name = this.src.Substring(this.attrs[cur].NameOff, this.attrs[cur].NameLen);
+            a.name = this.InternNameSlice(this.attrs[cur].NameOff, this.attrs[cur].NameLen);
             a.value = this.AttrValAt(cur);
             list.Add(a);
             cur = this.attrs[cur].NextAttr;
