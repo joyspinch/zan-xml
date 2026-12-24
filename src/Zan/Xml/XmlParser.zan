@@ -9,7 +9,7 @@ public class XmlParser {
     public static int MaxNodes = 2000000;
     public static int MaxAttributesPerElement = 8192;
     public static int MaxTotalAttributes = 4000000;
-    public static bool RejectDoctype = false;
+    public static bool RejectDoctype = true;
 
     // 解析 XML 字符串并返回惰性 Tape 驱动的 XmlDocument（自动剥除前导 UTF-8 BOM）。
     public static XmlDocument Parse(string src) {

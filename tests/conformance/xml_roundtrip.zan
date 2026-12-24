@@ -19,69 +19,80 @@ class Prog {
             + "  <payload><![CDATA[if (a<b && b>c) { x = \"s\"; }]]></payload>\n"
             + "  <path>C:\\dir\\file</path>\n"
             + "</config>\n";
-        XmlDocument doc = XmlDocument.Parse(src);
-        XmlNode cfg = doc.RootElement();
-        if (cfg == null) { bad = bad + 1; }
-        else {
-            if (cfg.name != "config") { bad = bad + 1; }
-            if (cfg.Attr("version") != "2") { bad = bad + 1; }
-            XmlNode server = cfg.Element("server");
-            if (server == null) { bad = bad + 1; }
+        // 安全默认：RejectDoctype 默认为 true，未显式放行时拒绝 DOCTYPE。
+        bool defaultRejected = false;
+        try { XmlDocument.Parse(src); } catch (XmlException e) { defaultRejected = true; }
+        if (!defaultRejected) { bad = bad + 1; }
+
+        bool savedRejectDoctype = XmlParser.RejectDoctype;
+        XmlParser.RejectDoctype = false;
+        try {
+            XmlDocument doc = XmlDocument.Parse(src);
+            XmlNode cfg = doc.RootElement();
+            if (cfg == null) { bad = bad + 1; }
             else {
-                if (server.Attr("host") != "127.0.0.1") { bad = bad + 1; }
-                if (server.Attr("port") != "8080") { bad = bad + 1; }
+                if (cfg.name != "config") { bad = bad + 1; }
+                if (cfg.Attr("version") != "2") { bad = bad + 1; }
+                XmlNode server = cfg.Element("server");
+                if (server == null) { bad = bad + 1; }
+                else {
+                    if (server.Attr("host") != "127.0.0.1") { bad = bad + 1; }
+                    if (server.Attr("port") != "8080") { bad = bad + 1; }
+                }
+                XmlNode title = cfg.Element("title");
+                if (title == null) { bad = bad + 1; }
+                else if (title.InnerText() != "A < B & C A 中") { bad = bad + 1; }
+                XmlNode payload = cfg.Element("payload");
+                if (payload == null) { bad = bad + 1; }
+                else if (payload.InnerText()
+                    != "if (a<b && b>c) { x = \"s\"; }") { bad = bad + 1; }
+                XmlNode pathEl = cfg.Element("path");
+                if (pathEl == null) { bad = bad + 1; }
+                else if (pathEl.InnerText() != "C:\\dir\\file") { bad = bad + 1; }
             }
-            XmlNode title = cfg.Element("title");
-            if (title == null) { bad = bad + 1; }
-            else if (title.InnerText() != "A < B & C A 中") { bad = bad + 1; }
-            XmlNode payload = cfg.Element("payload");
-            if (payload == null) { bad = bad + 1; }
-            else if (payload.InnerText()
-                != "if (a<b && b>c) { x = \"s\"; }") { bad = bad + 1; }
-            XmlNode pathEl = cfg.Element("path");
-            if (pathEl == null) { bad = bad + 1; }
-            else if (pathEl.InnerText() != "C:\\dir\\file") { bad = bad + 1; }
-        }
-        // 文档级节点全部保留：声明/注释/PI/DOCTYPE/根元素。
-        if (doc.children.Count != 5) { bad = bad + 1; }
-        if (doc.children[0].kind != 5) { bad = bad + 1; }
-        if (doc.children[0].Attr("version") != "1.0") { bad = bad + 1; }
-        if (doc.children[0].Attr("encoding") != "UTF-8") { bad = bad + 1; }
-        if (doc.children[1].kind != 3) { bad = bad + 1; }
-        if (doc.children[2].kind != 4) { bad = bad + 1; }
-        if (doc.children[3].kind != 6) { bad = bad + 1; }
-        // --- 紧凑往返：写→读→写 幂等，信息无损 ---
-        string compact = doc.ToXml();
-        XmlDocument re = XmlDocument.Parse(compact);
-        XmlNode reRoot = re.RootElement();
-        if (reRoot == null) { bad = bad + 1; }
-        else {
-            if (re.ToXml() != compact) { bad = bad + 1; }
-            XmlNode rt = reRoot.Element("title");
-            if (rt == null) { bad = bad + 1; }
-            else if (rt.InnerText() != "A < B & C A 中") { bad = bad + 1; }
-            XmlNode rp = reRoot.Element("payload");
-            if (rp == null) { bad = bad + 1; }
-            else if (rp.InnerText() != "if (a<b && b>c) { x = \"s\"; }") {
-                bad = bad + 1;
+            // 文档级节点全部保留：声明/注释/PI/DOCTYPE/根元素。
+            if (doc.children.Count != 5) { bad = bad + 1; }
+            if (doc.children[0].kind != 5) { bad = bad + 1; }
+            if (doc.children[0].Attr("version") != "1.0") { bad = bad + 1; }
+            if (doc.children[0].Attr("encoding") != "UTF-8") { bad = bad + 1; }
+            if (doc.children[1].kind != 3) { bad = bad + 1; }
+            if (doc.children[2].kind != 4) { bad = bad + 1; }
+            if (doc.children[3].kind != 6) { bad = bad + 1; }
+            // --- 紧凑往返：写→读→写 幂等，信息无损 ---
+            string compact = doc.ToXml();
+            XmlDocument re = XmlDocument.Parse(compact);
+            XmlNode reRoot = re.RootElement();
+            if (reRoot == null) { bad = bad + 1; }
+            else {
+                if (re.ToXml() != compact) { bad = bad + 1; }
+                XmlNode rt = reRoot.Element("title");
+                if (rt == null) { bad = bad + 1; }
+                else if (rt.InnerText() != "A < B & C A 中") { bad = bad + 1; }
+                XmlNode rp = reRoot.Element("payload");
+                if (rp == null) { bad = bad + 1; }
+                else if (rp.InnerText() != "if (a<b && b>c) { x = \"s\"; }") {
+                    bad = bad + 1;
+                }
             }
-        }
-        // --- 缩进：输出有层级缩进、可无损读回、再次输出幂等 ---
-        string pretty = doc.ToPrettyXml();
-        if (XmlNode.IndexOf(pretty, "\n  <server", 0) < 0) { bad = bad + 1; }
-        XmlDocument pre = XmlDocument.Parse(pretty);
-        XmlNode preRoot = pre.RootElement();
-        if (preRoot == null) { bad = bad + 1; }
-        else {
-            XmlNode pt = preRoot.Element("title");
-            if (pt == null) { bad = bad + 1; }
-            else if (pt.InnerText() != "A < B & C A 中") { bad = bad + 1; }
-            XmlNode pp = preRoot.Element("payload");
-            if (pp == null) { bad = bad + 1; }
-            else if (pp.InnerText() != "if (a<b && b>c) { x = \"s\"; }") {
-                bad = bad + 1;
+            // --- 缩进：输出有层级缩进、可无损读回、再次输出幂等 ---
+            string pretty = doc.ToPrettyXml();
+            if (XmlNode.IndexOf(pretty, "\n  <server", 0) < 0) { bad = bad + 1; }
+            XmlDocument pre = XmlDocument.Parse(pretty);
+            XmlNode preRoot = pre.RootElement();
+            if (preRoot == null) { bad = bad + 1; }
+            else {
+                XmlNode pt = preRoot.Element("title");
+                if (pt == null) { bad = bad + 1; }
+                else if (pt.InnerText() != "A < B & C A 中") { bad = bad + 1; }
+                XmlNode pp = preRoot.Element("payload");
+                if (pp == null) { bad = bad + 1; }
+                else if (pp.InnerText() != "if (a<b && b>c) { x = \"s\"; }") {
+                    bad = bad + 1;
+                }
+                if (pre.ToPrettyXml() != pretty) { bad = bad + 1; }
             }
-            if (pre.ToPrettyXml() != pretty) { bad = bad + 1; }
+        } finally {
+            XmlParser.RejectDoctype = savedRejectDoctype;
         }
         // --- 前缀回退：WebDAV 风格 multistatus（不带前缀查到带前缀元素）---
         string dav = "<?xml version=\"1.0\"?>\n"
