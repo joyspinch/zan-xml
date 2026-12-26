@@ -8,13 +8,17 @@ namespace Zan.Xml;
 // 零 DOM 扁平 XML Tape 解析器：与 JsonDoc 同构，采用连续结构数组（XmlTapeSlot[] / XmlTapeAttr[]）
 // 替代树形 XmlNode/List 对象图，在 ParseScoped 下配合线程局部工作区实现极低分配高吞吐解析。
 public class XmlDoc {
+    private static XmlTapeSlot[] EmptySlots = new XmlTapeSlot[0];
+    private static XmlTapeAttr[] EmptyAttrs = new XmlTapeAttr[0];
+    private static string[] EmptyPool = new string[0];
+
     public XmlTapeSlot[] slots;
     public int slotCount;
     public XmlTapeAttr[] attrs;
     public int attrCount;
-    public List<string> escPool;
+    public List<string>? escPool;
     public string src;
-    public byte[] ownedBuf;
+    public byte[]? ownedBuf;
     internal nint bufPtr;
     internal int len;
     internal int rootElement;
@@ -27,9 +31,9 @@ public class XmlDoc {
     private static ThreadLocal<XmlScratch> scratchPool = new ThreadLocal<XmlScratch>(() => new XmlScratch());
 
     public XmlDoc() {
-        this.slots = null;
+        this.slots = XmlDoc.EmptySlots;
         this.slotCount = 0;
-        this.attrs = null;
+        this.attrs = XmlDoc.EmptyAttrs;
         this.attrCount = 0;
         this.escPool = null;
         this.src = "";
@@ -39,16 +43,22 @@ public class XmlDoc {
         this.rootElement = -1;
         this.firstDocChild = -1;
         this.lastDocChild = -1;
-        this.namePool = null;
-        this.valPool = null;
+        this.namePool = XmlDoc.EmptyPool;
+        this.valPool = XmlDoc.EmptyPool;
         this.poolDirty = false;
     }
 
     internal static XmlScratch RentScratch() {
         XmlScratch sc = XmlDoc.scratchPool.Value;
         while (sc.Leased) {
-            if (sc.Next == null) { sc.Next = new XmlScratch(); }
-            sc = sc.Next;
+            XmlScratch? nxt = sc.Next;
+            if (nxt == null) {
+                XmlScratch created = new XmlScratch();
+                sc.Next = created;
+                sc = created;
+            } else {
+                sc = nxt;
+            }
         }
         sc.Leased = true;
         return sc;
@@ -92,9 +102,10 @@ public class XmlDoc {
             perm.rootElement = tmp.rootElement;
             perm.firstDocChild = tmp.firstDocChild;
             perm.lastDocChild = tmp.lastDocChild;
-            if (tmp.escPool != null && tmp.escPool.Count > 0) {
+            List<string>? tmpEsc = tmp.escPool;
+            if (tmpEsc != null && tmpEsc.Count > 0) {
                 // 持久文档接管当前转义表，避免逐条复制再逐条释放。
-                perm.escPool = tmp.escPool;
+                perm.escPool = tmpEsc;
                 tmp.escPool = null;
             }
             perm.slotCount = tmp.slotCount;
@@ -117,10 +128,13 @@ public class XmlDoc {
     }
 
     private static XmlDoc ParseBorrowedInto(string xml, nint ptr, int len, XmlScratch sc) {
-        XmlDoc doc = sc.ScratchDoc;
-        if (doc == null) {
+        XmlDoc? existing = sc.ScratchDoc;
+        XmlDoc doc;
+        if (existing == null) {
             doc = new XmlDoc();
             sc.ScratchDoc = doc;
+        } else {
+            doc = existing;
         }
         doc.src = xml;
         doc.ownedBuf = null;
@@ -146,7 +160,7 @@ public class XmlDoc {
 
     // 解析、回调或持久化复制抛错时同样归还。只让 sc 持有可复用的数组。
     private static void ReleaseScratch(XmlScratch sc) {
-        XmlDoc doc = sc.ScratchDoc;
+        XmlDoc? doc = sc.ScratchDoc;
         if (doc != null) {
             if (doc.poolDirty) {
                 string[] np = sc.NamePool;
@@ -157,22 +171,23 @@ public class XmlDoc {
                 }
                 doc.poolDirty = false;
             }
-            doc.namePool = null;
-            doc.valPool = null;
+            doc.namePool = XmlDoc.EmptyPool;
+            doc.valPool = XmlDoc.EmptyPool;
             doc.src = "";
             doc.ownedBuf = null;
             doc.bufPtr = (nint)0;
             doc.len = 0;
-            doc.slots = null;
-            doc.attrs = null;
+            doc.slots = XmlDoc.EmptySlots;
+            doc.attrs = XmlDoc.EmptyAttrs;
             doc.slotCount = 0;
             doc.attrCount = 0;
             doc.rootElement = -1;
             doc.firstDocChild = -1;
             doc.lastDocChild = -1;
-            if (doc.escPool != null) {
-                if (doc.escPool.Count > XmlScratch.MaxRetainedEscapes) { doc.escPool = null; }
-                else { doc.escPool.Clear(); }
+            List<string>? ep = doc.escPool;
+            if (ep != null) {
+                if (ep.Count > XmlScratch.MaxRetainedEscapes) { doc.escPool = null; }
+                else { ep.Clear(); }
             }
         }
         sc.EscBuilder.Clear();
@@ -353,9 +368,16 @@ public class XmlDoc {
                 i = j;
             }
         }
-        if (this.escPool == null) { this.escPool = new List<string>(); }
-        this.escPool.Add(sb.ToString());
-        return this.escPool.Count - 1;
+        List<string>? ep = this.escPool;
+        List<string> pool;
+        if (ep == null) {
+            pool = new List<string>();
+            this.escPool = pool;
+        } else {
+            pool = ep;
+        }
+        pool.Add(sb.ToString());
+        return pool.Count - 1;
     }
 
     private static void ParseCore(XmlDoc doc, XmlScratch sc) {
@@ -374,7 +396,7 @@ public class XmlDoc {
         bool sawRoot = false;
         bool sawDecl = false;
         bool sawDoctype = false;
-        HashSet<string> largeAttrSet = null;
+        HashSet<string>? largeAttrSet = null;
 
         while (pos < len) {
             if (depth == 0) {
@@ -417,10 +439,17 @@ public class XmlDoc {
                 if (doc.slots[parentSlot].LastChild >= 0 && doc.slots[doc.slots[parentSlot].LastChild].Kind == 1) {
                     int prev = doc.slots[parentSlot].LastChild;
                     string merged = doc.SlotText(prev) + doc.SlotText(tSlot);
-                    if (doc.escPool == null) { doc.escPool = new List<string>(); }
-                    doc.escPool.Add(merged);
+                    List<string>? ep = doc.escPool;
+                    List<string> pool;
+                    if (ep == null) {
+                        pool = new List<string>();
+                        doc.escPool = pool;
+                    } else {
+                        pool = ep;
+                    }
+                    pool.Add(merged);
                     doc.slots[prev].ValOff = -1;
-                    doc.slots[prev].ValLen = doc.escPool.Count - 1;
+                    doc.slots[prev].ValLen = pool.Count - 1;
                     doc.slotCount = doc.slotCount - 1;
                 } else {
                     doc.LinkChild(parentSlot, tSlot);
@@ -581,8 +610,9 @@ public class XmlDoc {
     }
 
     private int ParseAttrsCore(nint bp, Span<byte> buf, int len, int pos, int elemSlot, bool isDecl,
-                               ref bool selfClosing, ref HashSet<string> largeSet, XmlScratch sc) {
-        if (largeSet != null) { largeSet.Clear(); }
+                               ref bool selfClosing, ref HashSet<string>? largeSet, XmlScratch sc) {
+        HashSet<string>? ls = largeSet;
+        if (ls != null) { ls.Clear(); }
         bool usedSet = false;
         while (pos < len) {
             int c0 = buf[pos] & 255;
@@ -641,17 +671,24 @@ public class XmlDoc {
             int ac = this.slots[elemSlot].AttrCount;
             if (ac > 0) {
                 if (!usedSet && ac >= 16) {
-                    if (largeSet == null) { largeSet = new HashSet<string>(); }
+                    HashSet<string> curSet;
+                    if (ls == null) {
+                        curSet = new HashSet<string>();
+                        largeSet = curSet;
+                        ls = curSet;
+                    } else {
+                        curSet = ls;
+                    }
                     int cur = this.slots[elemSlot].FirstAttr;
                     while (cur >= 0) {
-                        largeSet.Add(this.src.Substring(this.attrs[cur].NameOff, this.attrs[cur].NameLen));
+                        curSet.Add(this.src.Substring(this.attrs[cur].NameOff, this.attrs[cur].NameLen));
                         cur = this.attrs[cur].NextAttr;
                     }
                     usedSet = true;
                 }
-                if (usedSet) {
+                if (usedSet && ls != null) {
                     string an = this.src.Substring(anStart, anLen);
-                    if (!largeSet.Add(an)) { XmlDoc.FailAt(bp, len, anStart, "duplicate attribute '" + an + "'"); }
+                    if (!ls.Add(an)) { XmlDoc.FailAt(bp, len, anStart, "duplicate attribute '" + an + "'"); }
                 } else {
                     int cur = this.slots[elemSlot].FirstAttr;
                     while (cur >= 0) {
@@ -763,7 +800,7 @@ public class XmlDoc {
 
     // 独立的惰性节点视图，修改不会回写 Tape。ParseScoped 中的视图与 doc 同寿命，
     // 仅可在当前回调内使用，包括经视图取得的所有子节点。
-    public XmlNode NodeAt(int at) {
+    public XmlNode? NodeAt(int at) {
         if (at < 0 || at >= this.slotCount) { return null; }
         return XmlNode.FromTapeSlot(this, at);
     }
@@ -777,7 +814,7 @@ public class XmlDoc {
         if (len <= 0) { return ""; }
         if (len > 40) { return this.src.Substring(off, len); }
         string[] pool = this.namePool;
-        if (pool == null) {
+        if (pool.Length == 0) {
             pool = new string[128];
             this.namePool = pool;
         }
@@ -798,7 +835,7 @@ public class XmlDoc {
         if (len <= 0) { return ""; }
         if (len > 20) { return this.src.Substring(off, len); }
         string[] pool = this.valPool;
-        if (pool == null) {
+        if (pool.Length == 0) {
             pool = new string[128];
             this.valPool = pool;
         }
@@ -835,7 +872,8 @@ public class XmlDoc {
         int vo = this.slots[at].ValOff;
         int vl = this.slots[at].ValLen;
         if (vo < 0) {
-            return (this.escPool != null && vl >= 0 && vl < this.escPool.Count) ? this.escPool[vl] : "";
+            List<string>? ep = this.escPool;
+            return (ep != null && vl >= 0 && vl < ep.Count) ? ep[vl] : "";
         }
         return vl <= 0 ? "" : this.src.Substring(vo, vl);
     }
@@ -862,7 +900,7 @@ public class XmlDoc {
         return this.slots[at].AttrCount;
     }
 
-    public string Attr(int at, string name) {
+    public string? Attr(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return null; }
         int nl = name.Length;
         int cur = this.slots[at].FirstAttr;
@@ -975,7 +1013,8 @@ public class XmlDoc {
         int vo = this.attrs[attrIdx].ValOff;
         int vl = this.attrs[attrIdx].ValLen;
         if (vo < 0) {
-            return (this.escPool != null && vl >= 0 && vl < this.escPool.Count) ? this.escPool[vl] : "";
+            List<string>? ep = this.escPool;
+            return (ep != null && vl >= 0 && vl < ep.Count) ? ep[vl] : "";
         }
         return this.InternValSlice(vo, vl);
     }
@@ -1021,7 +1060,7 @@ public class XmlDoc {
     }
 
     // 与 XmlNode.Attr 一致，缺失返回 null。
-    public string AttrOrLocal(int at, string name) {
+    public string? AttrOrLocal(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return null; }
         int nl = name.Length;
         bool checkLocal = nl == 0 || Buffer.IndexOf(name, 0, nl, (byte)58) < 0;
@@ -1111,7 +1150,7 @@ public class XmlDoc {
         }
     }
 
-    internal List<XmlAttribute> MaterializeAttrs(int at) {
+    internal List<XmlAttribute>? MaterializeAttrs(int at) {
         if (at < 0 || at >= this.slotCount || this.slots[at].AttrCount <= 0) { return null; }
         List<XmlAttribute> list = new List<XmlAttribute>(this.slots[at].AttrCount);
         int cur = this.slots[at].FirstAttr;
@@ -1125,7 +1164,7 @@ public class XmlDoc {
         return list;
     }
 
-    internal List<XmlNode> MaterializeChildren(int at) {
+    internal List<XmlNode>? MaterializeChildren(int at) {
         if (at < 0 || at >= this.slotCount || this.slots[at].ChildCount <= 0) { return null; }
         List<XmlNode> list = new List<XmlNode>(this.slots[at].ChildCount);
         int c = this.slots[at].FirstChild;

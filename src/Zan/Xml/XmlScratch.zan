@@ -16,8 +16,8 @@ public class XmlScratch {
     internal const int MaxRetainedEscapes = 16384;
     internal const int MaxRetainedEscapeBytes = 65536;
     internal bool Leased;
-    internal XmlScratch Next;
-    internal XmlDoc ScratchDoc;
+    internal XmlScratch? Next;
+    internal XmlDoc? ScratchDoc;
     internal string[] NamePool;
     internal string[] ValPool;
 

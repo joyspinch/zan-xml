@@ -5,7 +5,7 @@ namespace Zan.Xml;
 // 值为实体解码、CR 归一后的文本。
 public class XmlAttribute {
     // 属性名（原样，含前缀）。
-    public string name;
+    public string name = "";
     // 属性值（已解码）。
-    public string value;
+    public string value = "";
 }
