@@ -3,6 +3,7 @@
 /publish/
 /_scratch/
 /.zan-packages/
+.zan-cache/
 __pycache__/
 *.py[cod]
 *.exe
