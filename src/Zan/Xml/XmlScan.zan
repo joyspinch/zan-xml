@@ -1,10 +1,11 @@
 using System;
+using System.Interop;
 using System.Numerics;
 using System.Runtime.Intrinsics;
 
 namespace Zan.Xml;
 
-// 跨平台 Vector128 XML 扫描器：在单一 SIMD 通道内完成边界定位与合法字符校验。
+// 跨平台 Vector128 XML 扫描器：在单一 SIMD 通道内完成边界定位、转义检测与合法字符校验。
 internal class XmlScan {
     // 单遍扫描属性引号内字节：命中闭合引号 q 返回 >= 0；
     // 命中 '<'、'&'、'\r' 或非法 C0 控制符返回 -1 - hitPos；到末尾未闭合返回 end。
@@ -15,30 +16,32 @@ internal class XmlScan {
             Vector128 vq = Vector128.Create((byte)quote);
             Vector128 vlt = Vector128.Create((byte)60);
             Vector128 vamp = Vector128.Create((byte)38);
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v10 = Vector128.Create((byte)10);
             Vector128 maskE0 = Vector128.Create((byte)0xE0);
             Vector128 zero = Vector128.Zero;
             while (end - pos >= 16) {
                 Vector128 chunk = Vector128.Load(addr + (nint)pos);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 badC0 = Vector128.Xor(isC0, Vector128.Or(Vector128.Equals(chunk, v9), Vector128.Equals(chunk, v10)));
                 Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vq), Vector128.Equals(chunk, vlt));
-                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vamp), Vector128.Equals(Vector128.And(chunk, maskE0), zero));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vamp), badC0);
                 Vector128 matched = Vector128.Or(m1, m2);
                 if (matched.Low != 0L) {
                     int hit = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
-                    int b = s[hit] & 255;
-                    if (b == 9 || b == 10) { pos = hit + 1; continue; }
+                    int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)hit);
                     return b == quote ? hit : -1 - hit;
                 }
                 if (matched.High != 0L) {
                     int hit = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
-                    int b = s[hit] & 255;
-                    if (b == 9 || b == 10) { pos = hit + 1; continue; }
+                    int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)hit);
                     return b == quote ? hit : -1 - hit;
                 }
                 pos = pos + 16;
             }
         }
         while (pos < end) {
-            int b = s[pos] & 255;
+            int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)pos);
             if (b == quote) { return pos; }
             if (b == 60 || b == 38 || b == 13 || (b < 32 && b != 9 && b != 10)) { return -1 - pos; }
             pos = pos + 1;
@@ -46,43 +49,150 @@ internal class XmlScan {
         return end;
     }
 
-    // 单遍扫描文本节点字节：干净抵达 '<' 或 end 返回 >= 0；
-    // 命中 '&'、'\r' 或非法 C0 控制符返回 -1 - hitPos。
+    // 单遍扫描文本节点字节：干净抵达 '<' 或 end（且不含 "]]>"、'&'、'\r'、非法 C0）返回 >= 0；
+    // 命中 '&'、'\r'、非法 C0 控制符或 "]]>" 返回 -1 - hitPos。
     internal static int ScanText(string s, int pos, int end) {
         if (pos >= end) { return end; }
         nint addr = (nint)s;
         if (end - pos >= 16) {
             Vector128 vlt = Vector128.Create((byte)60);
             Vector128 vamp = Vector128.Create((byte)38);
+            Vector128 vrb = Vector128.Create((byte)93);
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v10 = Vector128.Create((byte)10);
             Vector128 maskE0 = Vector128.Create((byte)0xE0);
             Vector128 zero = Vector128.Zero;
             while (end - pos >= 16) {
                 Vector128 chunk = Vector128.Load(addr + (nint)pos);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 badC0 = Vector128.Xor(isC0, Vector128.Or(Vector128.Equals(chunk, v9), Vector128.Equals(chunk, v10)));
                 Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vlt), Vector128.Equals(chunk, vamp));
-                Vector128 m2 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vrb), badC0);
                 Vector128 matched = Vector128.Or(m1, m2);
                 if (matched.Low != 0L) {
                     int hit = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
-                    int b = s[hit] & 255;
-                    if (b == 9 || b == 10) { pos = hit + 1; continue; }
-                    return b == 60 ? hit : -1 - hit;
+                    int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)hit);
+                    if (b == 60) { return hit; }
+                    if (b == 93) {
+                        if (hit + 2 < end
+                            && NativeMemory.ReadUnaligned<byte>(addr + (nint)(hit + 1)) == 93
+                            && NativeMemory.ReadUnaligned<byte>(addr + (nint)(hit + 2)) == 62) {
+                            return -1 - hit;
+                        }
+                        pos = hit + 1;
+                        continue;
+                    }
+                    return -1 - hit;
                 }
                 if (matched.High != 0L) {
                     int hit = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
-                    int b = s[hit] & 255;
-                    if (b == 9 || b == 10) { pos = hit + 1; continue; }
-                    return b == 60 ? hit : -1 - hit;
+                    int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)hit);
+                    if (b == 60) { return hit; }
+                    if (b == 93) {
+                        if (hit + 2 < end
+                            && NativeMemory.ReadUnaligned<byte>(addr + (nint)(hit + 1)) == 93
+                            && NativeMemory.ReadUnaligned<byte>(addr + (nint)(hit + 2)) == 62) {
+                            return -1 - hit;
+                        }
+                        pos = hit + 1;
+                        continue;
+                    }
+                    return -1 - hit;
                 }
                 pos = pos + 16;
             }
         }
         while (pos < end) {
-            int b = s[pos] & 255;
+            int b = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)pos);
             if (b == 60) { return pos; }
+            if (b == 93) {
+                if (pos + 2 < end
+                    && NativeMemory.ReadUnaligned<byte>(addr + (nint)(pos + 1)) == 93
+                    && NativeMemory.ReadUnaligned<byte>(addr + (nint)(pos + 2)) == 62) {
+                    return -1 - pos;
+                }
+                pos = pos + 1;
+                continue;
+            }
             if (b == 38 || b == 13 || (b < 32 && b != 9 && b != 10)) { return -1 - pos; }
             pos = pos + 1;
         }
         return end;
+    }
+
+    // 序列化文本节点精确扫描：仅在命中 '<'、'>'、'&'、'\r' 或非法 C0 控制符时返回位置，否则返回 -1。
+    internal static int FindEscapeText(nint addr, int pos, int end) {
+        if (end - pos >= 16) {
+            Vector128 vlt = Vector128.Create((byte)60);
+            Vector128 vgt = Vector128.Create((byte)62);
+            Vector128 vamp = Vector128.Create((byte)38);
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v10 = Vector128.Create((byte)10);
+            Vector128 maskE0 = Vector128.Create((byte)0xE0);
+            Vector128 zero = Vector128.Zero;
+            while (end - pos >= 16) {
+                Vector128 chunk = Vector128.Load(addr + (nint)pos);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 badC0 = Vector128.Xor(isC0, Vector128.Or(Vector128.Equals(chunk, v9), Vector128.Equals(chunk, v10)));
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vlt), Vector128.Equals(chunk, vgt));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vamp), badC0);
+                Vector128 matched = Vector128.Or(m1, m2);
+                if (matched.Low != 0L) {
+                    return pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
+                }
+                if (matched.High != 0L) {
+                    return pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
+                }
+                pos = pos + 16;
+            }
+        }
+        while (pos < end) {
+            int c = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)pos);
+            if (c <= 62) {
+                if (c == 38 || c == 60 || c == 62 || c == 13 || (c < 32 && c != 9 && c != 10)) {
+                    return pos;
+                }
+            }
+            pos = pos + 1;
+        }
+        return -1;
+    }
+
+    // 序列化属性值精确扫描：仅在命中 '<'、'>'、'&'、'"'、'\'' 或任意 < 32 字节（含 \t\n\r 与非法 C0）时返回位置，否则返回 -1。
+    internal static int FindEscapeAttr(nint addr, int pos, int end) {
+        if (end - pos >= 16) {
+            Vector128 vlt = Vector128.Create((byte)60);
+            Vector128 vgt = Vector128.Create((byte)62);
+            Vector128 vamp = Vector128.Create((byte)38);
+            Vector128 vdq = Vector128.Create((byte)34);
+            Vector128 vsq = Vector128.Create((byte)39);
+            Vector128 maskE0 = Vector128.Create((byte)0xE0);
+            Vector128 zero = Vector128.Zero;
+            while (end - pos >= 16) {
+                Vector128 chunk = Vector128.Load(addr + (nint)pos);
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vlt), Vector128.Equals(chunk, vgt));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vamp), Vector128.Equals(chunk, vdq));
+                Vector128 m3 = Vector128.Or(Vector128.Equals(chunk, vsq), Vector128.Equals(Vector128.And(chunk, maskE0), zero));
+                Vector128 matched = Vector128.Or(Vector128.Or(m1, m2), m3);
+                if (matched.Low != 0L) {
+                    return pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
+                }
+                if (matched.High != 0L) {
+                    return pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
+                }
+                pos = pos + 16;
+            }
+        }
+        while (pos < end) {
+            int c = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)pos);
+            if (c <= 62) {
+                if (c < 32 || c == 34 || c == 38 || c == 39 || c == 60 || c == 62) {
+                    return pos;
+                }
+            }
+            pos = pos + 1;
+        }
+        return -1;
     }
 
     // SIMD 检查原始 XML 字节中是否含有非法 C0 控制字符（返回首个非法位置，全部合法返回 -1）。
@@ -98,28 +208,25 @@ internal class XmlScan {
         if (count >= 16) {
             Vector128 maskE0 = Vector128.Create((byte)0xE0);
             Vector128 zero = Vector128.Zero;
+            Vector128 v9 = Vector128.Create((byte)9);
+            Vector128 v10 = Vector128.Create((byte)10);
+            Vector128 v13 = Vector128.Create((byte)13);
             while (end - i >= 16) {
                 Vector128 chunk = Vector128.Load(addr + (nint)i);
-                Vector128 matched = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
-                ulong lo = (ulong)matched.Low & 0x8080808080808080UL;
-                while (lo != 0UL) {
-                    int hit = i + (BitOperations.TrailingZeroCount(lo) >> 3);
-                    int c = s[hit] & 255;
-                    if (c != 9 && c != 10 && c != 13) { return hit; }
-                    lo = lo & (lo - 1UL);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 okWs = Vector128.Or(Vector128.Or(Vector128.Equals(chunk, v9), Vector128.Equals(chunk, v10)), Vector128.Equals(chunk, v13));
+                Vector128 bad = Vector128.Xor(isC0, okWs);
+                if (bad.Low != 0L) {
+                    return i + (BitOperations.TrailingZeroCount(bad.Low) >> 3);
                 }
-                ulong hi = (ulong)matched.High & 0x8080808080808080UL;
-                while (hi != 0UL) {
-                    int hit = i + 8 + (BitOperations.TrailingZeroCount(hi) >> 3);
-                    int c = s[hit] & 255;
-                    if (c != 9 && c != 10 && c != 13) { return hit; }
-                    hi = hi & (hi - 1UL);
+                if (bad.High != 0L) {
+                    return i + 8 + (BitOperations.TrailingZeroCount(bad.High) >> 3);
                 }
                 i = i + 16;
             }
         }
         while (i < end) {
-            int c = s[i] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(addr + (nint)i);
             if (c < 32 && c != 9 && c != 10 && c != 13) { return i; }
             i = i + 1;
         }
@@ -147,7 +254,7 @@ internal class XmlScan {
             }
         }
         while (pos < end) {
-            if ((s[pos] & 255) < 64) { return true; }
+            if ((int)NativeMemory.ReadUnaligned<byte>(addr + (nint)pos) < 64) { return true; }
             pos = pos + 1;
         }
         return false;

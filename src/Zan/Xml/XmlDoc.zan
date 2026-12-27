@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Interop;
 using System.Text;
 using System.Threading;
 
@@ -194,51 +195,65 @@ public class XmlDoc {
         sc.Leased = false;
     }
 
+    [AlwaysInline]
     private int AllocSlot(int kind) {
-        int maxN = XmlParser.MaxNodes;
-        if (maxN > 0 && this.slotCount >= maxN) {
-            throw new XmlException("XML node count exceeds MaxNodes limit");
-        }
-        if (this.slotCount >= this.slots.Length) {
-            int ncap = this.slots.Length < 1024 ? 1024 : this.slots.Length * 2;
-            XmlTapeSlot[] grown = new XmlTapeSlot[ncap];
-            Array.Copy<XmlTapeSlot>(this.slots, 0, grown, 0, this.slotCount);
-            this.slots = grown;
-        }
         int idx = this.slotCount;
+        int maxN = XmlParser.MaxNodes;
+        if ((maxN > 0 && idx >= maxN) || idx >= this.slots.Length) {
+            this.GrowSlotsSlow(maxN);
+        }
         this.slotCount = idx + 1;
-        this.slots[idx].Kind = kind;
-        this.slots[idx].NameOff = -1;
-        this.slots[idx].NameLen = 0;
-        this.slots[idx].ValOff = -1;
-        this.slots[idx].ValLen = -1;
-        this.slots[idx].FirstAttr = -1;
-        this.slots[idx].LastAttr = -1;
-        this.slots[idx].AttrCount = 0;
-        this.slots[idx].FirstChild = -1;
-        this.slots[idx].LastChild = -1;
-        this.slots[idx].NextSibling = -1;
-        this.slots[idx].ChildCount = 0;
+        XmlTapeSlot[] sArr = this.slots;
+        sArr[idx].Kind = kind;
+        sArr[idx].NameOff = -1;
+        sArr[idx].NameLen = 0;
+        sArr[idx].ValOff = -1;
+        sArr[idx].ValLen = -1;
+        sArr[idx].FirstAttr = -1;
+        sArr[idx].LastAttr = -1;
+        sArr[idx].AttrCount = 0;
+        sArr[idx].FirstChild = -1;
+        sArr[idx].LastChild = -1;
+        sArr[idx].NextSibling = -1;
+        sArr[idx].ChildCount = 0;
         return idx;
     }
 
+    [NoInline]
+    private void GrowSlotsSlow(int maxN) {
+        if (maxN > 0 && this.slotCount >= maxN) {
+            throw new XmlException("XML node count exceeds MaxNodes limit");
+        }
+        int ncap = this.slots.Length < 1024 ? 1024 : this.slots.Length * 2;
+        XmlTapeSlot[] grown = new XmlTapeSlot[ncap];
+        Array.Copy<XmlTapeSlot>(this.slots, 0, grown, 0, this.slotCount);
+        this.slots = grown;
+    }
+
+    [AlwaysInline]
     private int AllocAttr() {
-        int maxA = XmlParser.MaxTotalAttributes;
-        if (maxA > 0 && this.attrCount >= maxA) {
-            throw new XmlException("XML attribute count exceeds MaxTotalAttributes limit");
-        }
-        if (this.attrCount >= this.attrs.Length) {
-            int ncap = this.attrs.Length < 1024 ? 1024 : this.attrs.Length * 2;
-            XmlTapeAttr[] grown = new XmlTapeAttr[ncap];
-            Array.Copy<XmlTapeAttr>(this.attrs, 0, grown, 0, this.attrCount);
-            this.attrs = grown;
-        }
         int idx = this.attrCount;
+        int maxA = XmlParser.MaxTotalAttributes;
+        if ((maxA > 0 && idx >= maxA) || idx >= this.attrs.Length) {
+            this.GrowAttrsSlow(maxA);
+        }
         this.attrCount = idx + 1;
         this.attrs[idx].NextAttr = -1;
         return idx;
     }
 
+    [NoInline]
+    private void GrowAttrsSlow(int maxA) {
+        if (maxA > 0 && this.attrCount >= maxA) {
+            throw new XmlException("XML attribute count exceeds MaxTotalAttributes limit");
+        }
+        int ncap = this.attrs.Length < 1024 ? 1024 : this.attrs.Length * 2;
+        XmlTapeAttr[] grown = new XmlTapeAttr[ncap];
+        Array.Copy<XmlTapeAttr>(this.attrs, 0, grown, 0, this.attrCount);
+        this.attrs = grown;
+    }
+
+    [AlwaysInline]
     private void LinkChild(int parentSlot, int childSlot) {
         if (parentSlot < 0) {
             if (this.firstDocChild < 0) { this.firstDocChild = childSlot; }
@@ -246,47 +261,90 @@ public class XmlDoc {
             this.lastDocChild = childSlot;
             return;
         }
-        if (this.slots[parentSlot].FirstChild < 0) {
-            this.slots[parentSlot].FirstChild = childSlot;
+        XmlTapeSlot[] sArr = this.slots;
+        if (sArr[parentSlot].FirstChild < 0) {
+            sArr[parentSlot].FirstChild = childSlot;
         } else {
-            this.slots[this.slots[parentSlot].LastChild].NextSibling = childSlot;
+            sArr[sArr[parentSlot].LastChild].NextSibling = childSlot;
         }
-        this.slots[parentSlot].LastChild = childSlot;
-        this.slots[parentSlot].ChildCount = this.slots[parentSlot].ChildCount + 1;
+        sArr[parentSlot].LastChild = childSlot;
+        sArr[parentSlot].ChildCount = sArr[parentSlot].ChildCount + 1;
     }
 
+    [NoInline]
     private static void FailAt(nint bp, int len, int pos, string msg) {
         int line = 1;
         int col = 1;
         int stop = pos < len ? pos : len;
         if (stop > 0 && bp != (nint)0) {
-            Span<byte> buf = new Span<byte>(bp, stop);
             for (int i = 0; i < stop; i = i + 1) {
-                if ((buf[i] & 255) == 10) { line = line + 1; col = 1; }
+                if (NativeMemory.ReadUnaligned<byte>(bp + (nint)i) == 10) { line = line + 1; col = 1; }
                 else { col = col + 1; }
             }
         }
         throw new XmlException(msg + " at line " + Convert.ToString(line) + ", column " + Convert.ToString(col));
     }
 
-    private static int SkipWs(Span<byte> buf, int pos, int len) {
+    [AlwaysInline]
+    private static bool BytesEqual(nint bp, int a, int b, int n) {
+        nint pa = bp + (nint)a;
+        nint pb = bp + (nint)b;
+        int i = 0;
+        while (i + 8 <= n) {
+            if (NativeMemory.ReadUnaligned<ulong>(pa + (nint)i) != NativeMemory.ReadUnaligned<ulong>(pb + (nint)i)) { return false; }
+            i = i + 8;
+        }
+        if (i + 4 <= n) {
+            if (NativeMemory.ReadUnaligned<uint>(pa + (nint)i) != NativeMemory.ReadUnaligned<uint>(pb + (nint)i)) { return false; }
+            i = i + 4;
+        }
+        while (i < n) {
+            if (NativeMemory.ReadUnaligned<byte>(pa + (nint)i) != NativeMemory.ReadUnaligned<byte>(pb + (nint)i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    [AlwaysInline]
+    private static bool BytesEqualStr(nint bp, int off, string s, int n) {
+        nint pa = bp + (nint)off;
+        nint pb = (nint)s;
+        int i = 0;
+        while (i + 8 <= n) {
+            if (NativeMemory.ReadUnaligned<ulong>(pa + (nint)i) != NativeMemory.ReadUnaligned<ulong>(pb + (nint)i)) { return false; }
+            i = i + 8;
+        }
+        if (i + 4 <= n) {
+            if (NativeMemory.ReadUnaligned<uint>(pa + (nint)i) != NativeMemory.ReadUnaligned<uint>(pb + (nint)i)) { return false; }
+            i = i + 4;
+        }
+        while (i < n) {
+            if (NativeMemory.ReadUnaligned<byte>(pa + (nint)i) != NativeMemory.ReadUnaligned<byte>(pb + (nint)i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    [AlwaysInline]
+    private static int SkipWs(nint bp, int pos, int len) {
         while (pos < len) {
-            int c = buf[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
             if (c == 32 || c == 9 || c == 10 || c == 13) { pos = pos + 1; }
             else { break; }
         }
         return pos;
     }
 
-    private static int ReadNameEnd(nint bp, Span<byte> buf, int pos, int len) {
+    [AlwaysInline]
+    private static int ReadNameEnd(nint bp, int pos, int len) {
         if (pos >= len) { XmlDoc.FailAt(bp, len, pos, "expected a name"); }
-        int c0 = buf[pos] & 255;
+        int c0 = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
         if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95 || c0 == 58 || c0 >= 128)) {
             XmlDoc.FailAt(bp, len, pos, "expected a name");
         }
         int p = pos + 1;
         while (p < len) {
-            int c = buf[p] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)p);
             if (c < 64) {
                 if ((0x07FF600000000000L & (1L << c)) == 0L) { break; }
             } else if (c < 128) {
@@ -386,7 +444,9 @@ public class XmlDoc {
         if (len == 0 || bp == (nint)0) { throw new XmlException("no root element at line 1, column 1"); }
         Span<byte> buf = new Span<byte>(bp, len);
         int pos = 0;
-        if (len >= 3 && (buf[0] & 255) == 239 && (buf[1] & 255) == 187 && (buf[2] & 255) == 191) {
+        if (len >= 3 && NativeMemory.ReadUnaligned<byte>(bp) == 239
+            && NativeMemory.ReadUnaligned<byte>(bp + (nint)1) == 187
+            && NativeMemory.ReadUnaligned<byte>(bp + (nint)2) == 191) {
             pos = 3;
         }
         int[] frames = sc.Frames;
@@ -400,13 +460,13 @@ public class XmlDoc {
 
         while (pos < len) {
             if (depth == 0) {
-                pos = XmlDoc.SkipWs(buf, pos, len);
+                pos = XmlDoc.SkipWs(bp, pos, len);
                 if (pos >= len) { break; }
-                if ((buf[pos] & 255) != 60) {
+                if (NativeMemory.ReadUnaligned<byte>(bp + (nint)pos) != 60) {
                     XmlDoc.FailAt(bp, len, pos, "unexpected text outside the root element");
                 }
             }
-            int c = buf[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
             if (c != 60) {
                 int start = pos;
                 int fastEnd = XmlScan.ScanText(doc.src, start, len);
@@ -416,10 +476,6 @@ public class XmlDoc {
                 if (fastEnd >= 0) {
                     textEnd = fastEnd;
                     pos = fastEnd;
-                    int rb = Buffer.IndexOf(doc.src, start, textEnd - start, (byte)93);
-                    if (rb >= 0 && XmlDoc.FindBytes3(doc.src, rb, textEnd, 93, 93, 62) >= 0) {
-                        XmlDoc.FailAt(bp, len, rb, "illegal ']]>' sequence in text content");
-                    }
                     tSlot = doc.AllocSlot(1);
                     doc.slots[tSlot].ValOff = start;
                     doc.slots[tSlot].ValLen = fastEnd - start;
@@ -457,23 +513,23 @@ public class XmlDoc {
                 continue;
             }
 
-            int next = pos + 1 < len ? (buf[pos + 1] & 255) : -1;
+            int next = pos + 1 < len ? (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 1)) : -1;
             if (next == 47) {
                 if (depth == 0) { XmlDoc.FailAt(bp, len, pos, "unexpected closing tag"); }
                 int elemSlot = frames[depth - 1];
                 int p = pos + 2;
                 int expOff = doc.slots[elemSlot].NameOff;
                 int expLen = doc.slots[elemSlot].NameLen;
-                if (p + expLen < len && Buffer.SequenceEqual(doc.src, expOff, doc.src, p, expLen)) {
-                    int after = buf[p + expLen] & 255;
+                if (p + expLen < len && XmlDoc.BytesEqual(bp, expOff, p, expLen)) {
+                    int after = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(p + expLen));
                     if (after == 62) {
                         pos = p + expLen + 1;
                         depth = depth - 1;
                         continue;
                     }
                     if (after == 32 || after == 9 || after == 10 || after == 13) {
-                        p = XmlDoc.SkipWs(buf, p + expLen, len);
-                        if (p >= len || (buf[p] & 255) != 62) {
+                        p = XmlDoc.SkipWs(bp, p + expLen, len);
+                        if (p >= len || NativeMemory.ReadUnaligned<byte>(bp + (nint)p) != 62) {
                             XmlDoc.FailAt(bp, len, p, "expected '>' after closing tag name");
                         }
                         pos = p + 1;
@@ -481,11 +537,11 @@ public class XmlDoc {
                         continue;
                     }
                 }
-                int cnEnd = XmlDoc.ReadNameEnd(bp, buf, p, len);
+                int cnEnd = XmlDoc.ReadNameEnd(bp, p, len);
                 string closeName = doc.src.Substring(p, cnEnd - p);
                 string openName = doc.src.Substring(expOff, expLen);
-                p = XmlDoc.SkipWs(buf, cnEnd, len);
-                if (p >= len || (buf[p] & 255) != 62) { XmlDoc.FailAt(bp, len, p, "expected '>' after closing tag name"); }
+                p = XmlDoc.SkipWs(bp, cnEnd, len);
+                if (p >= len || NativeMemory.ReadUnaligned<byte>(bp + (nint)p) != 62) { XmlDoc.FailAt(bp, len, p, "expected '>' after closing tag name"); }
                 if (closeName != openName) { XmlDoc.FailAt(bp, len, p, "mismatched closing tag </" + closeName + "> for <" + openName + ">"); }
                 pos = p + 1;
                 depth = depth - 1;
@@ -493,7 +549,7 @@ public class XmlDoc {
             }
 
             if (next == 33) {
-                if (pos + 4 <= len && (buf[pos + 2] & 255) == 45 && (buf[pos + 3] & 255) == 45) {
+                if (pos + 4 <= len && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 2)) == 45 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 3)) == 45) {
                     int cs = pos + 4;
                     int hit = XmlDoc.FindBytes3(doc.src, cs, len, 45, 45, 62);
                     if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated comment"); }
@@ -505,7 +561,7 @@ public class XmlDoc {
                     pos = hit + 3;
                     continue;
                 }
-                if (pos + 9 <= len && Buffer.SequenceEqual(doc.src, pos, "<![CDATA[", 0, 9)) {
+                if (pos + 9 <= len && XmlDoc.BytesEqualStr(bp, pos, "<![CDATA[", 9)) {
                     int ds = pos + 9;
                     int hit = XmlDoc.FindBytes3(doc.src, ds, len, 93, 93, 62);
                     if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated CDATA section"); }
@@ -518,8 +574,8 @@ public class XmlDoc {
                     pos = hit + 3;
                     continue;
                 }
-                if (depth == 0 && pos + 10 <= len && Buffer.SequenceEqual(doc.src, pos, "<!DOCTYPE", 0, 9)) {
-                    int afterDt = buf[pos + 9] & 255;
+                if (depth == 0 && pos + 10 <= len && XmlDoc.BytesEqualStr(bp, pos, "<!DOCTYPE", 9)) {
+                    int afterDt = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 9));
                     if (afterDt != 32 && afterDt != 9 && afterDt != 10 && afterDt != 13) {
                         XmlDoc.FailAt(bp, len, pos, "malformed DOCTYPE declaration");
                     }
@@ -540,8 +596,8 @@ public class XmlDoc {
 
             if (next == 63) {
                 pos = pos + 2;
-                int tEnd = XmlDoc.ReadNameEnd(bp, buf, pos, len);
-                bool isDecl = (tEnd - pos == 3) && (buf[pos] & 255) == 120 && (buf[pos + 1] & 255) == 109 && (buf[pos + 2] & 255) == 108;
+                int tEnd = XmlDoc.ReadNameEnd(bp, pos, len);
+                bool isDecl = (tEnd - pos == 3) && NativeMemory.ReadUnaligned<byte>(bp + (nint)pos) == 120 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 1)) == 109 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 2)) == 108;
                 if (isDecl) {
                     if (depth > 0 || sawDecl || sawRoot || sawDoctype || doc.firstDocChild >= 0) {
                         XmlDoc.FailAt(bp, len, pos, "XML declaration is only allowed once at the start of the document");
@@ -560,7 +616,7 @@ public class XmlDoc {
                 int piSlot = doc.AllocSlot(4);
                 doc.slots[piSlot].NameOff = tStart;
                 doc.slots[piSlot].NameLen = tEnd - tStart;
-                pos = XmlDoc.SkipWs(buf, tEnd, len);
+                pos = XmlDoc.SkipWs(bp, tEnd, len);
                 int bStart = pos;
                 int hit = XmlDoc.FindBytes2(doc.src, bStart, len, 63, 62);
                 if (hit < 0) { XmlDoc.FailAt(bp, len, len, "unterminated processing instruction"); }
@@ -581,7 +637,7 @@ public class XmlDoc {
 
             pos = pos + 1;
             int nameStart = pos;
-            int nameEnd = XmlDoc.ReadNameEnd(bp, buf, nameStart, len);
+            int nameEnd = XmlDoc.ReadNameEnd(bp, nameStart, len);
             int eSlot = doc.AllocSlot(0);
             doc.slots[eSlot].NameOff = nameStart;
             doc.slots[eSlot].NameLen = nameEnd - nameStart;
@@ -615,13 +671,13 @@ public class XmlDoc {
         if (ls != null) { ls.Clear(); }
         bool usedSet = false;
         while (pos < len) {
-            int c0 = buf[pos] & 255;
-            if (c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13) { pos = XmlDoc.SkipWs(buf, pos + 1, len); }
+            int c0 = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
+            if (c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13) { pos = XmlDoc.SkipWs(bp, pos + 1, len); }
             if (pos >= len) { break; }
-            int c = buf[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
             if (isDecl) {
                 if (c == 63) {
-                    if (pos + 1 < len && (buf[pos + 1] & 255) == 62) {
+                    if (pos + 1 < len && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 1)) == 62) {
                         selfClosing = true;
                         return pos + 2;
                     }
@@ -630,7 +686,7 @@ public class XmlDoc {
             } else {
                 if (c == 62) { selfClosing = false; return pos + 1; }
                 if (c == 47) {
-                    if (pos + 1 < len && (buf[pos + 1] & 255) == 62) {
+                    if (pos + 1 < len && NativeMemory.ReadUnaligned<byte>(bp + (nint)(pos + 1)) == 62) {
                         selfClosing = true;
                         return pos + 2;
                     }
@@ -641,13 +697,13 @@ public class XmlDoc {
                 XmlDoc.FailAt(bp, len, pos, "attribute count exceeds MaxAttributesPerElement limit");
             }
             int anStart = pos;
-            int anEnd = XmlDoc.ReadNameEnd(bp, buf, anStart, len);
+            int anEnd = XmlDoc.ReadNameEnd(bp, anStart, len);
             int anLen = anEnd - anStart;
-            pos = XmlDoc.SkipWs(buf, anEnd, len);
-            if (pos >= len || (buf[pos] & 255) != 61) { XmlDoc.FailAt(bp, len, pos, "expected '=' after attribute name"); }
-            pos = XmlDoc.SkipWs(buf, pos + 1, len);
+            pos = XmlDoc.SkipWs(bp, anEnd, len);
+            if (pos >= len || NativeMemory.ReadUnaligned<byte>(bp + (nint)pos) != 61) { XmlDoc.FailAt(bp, len, pos, "expected '=' after attribute name"); }
+            pos = XmlDoc.SkipWs(bp, pos + 1, len);
             if (pos >= len) { XmlDoc.FailAt(bp, len, pos, "attribute value must be quoted"); }
-            int q = buf[pos] & 255;
+            int q = (int)NativeMemory.ReadUnaligned<byte>(bp + (nint)pos);
             if (q != 34 && q != 39) { XmlDoc.FailAt(bp, len, pos, "attribute value must be quoted"); }
             int vStart = pos + 1;
 
@@ -693,7 +749,7 @@ public class XmlDoc {
                     int cur = this.slots[elemSlot].FirstAttr;
                     while (cur >= 0) {
                         if (this.attrs[cur].NameLen == anLen
-                            && Buffer.SequenceEqual(this.src, this.attrs[cur].NameOff, this.src, anStart, anLen)) {
+                            && XmlDoc.BytesEqual(bp, this.attrs[cur].NameOff, anStart, anLen)) {
                             XmlDoc.FailAt(bp, len, anStart, "duplicate attribute");
                         }
                         cur = this.attrs[cur].NextAttr;
@@ -818,14 +874,17 @@ public class XmlDoc {
             pool = new string[128];
             this.namePool = pool;
         }
-        string s = this.src;
-        int h = ((s[off] & 255) * 131) ^ ((s[off + len - 1] & 255) * 37) ^ ((s[off + (len >> 1)] & 255) * 17) ^ (len * 7);
+        nint bp = this.bufPtr;
+        int h = ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)off) * 131)
+            ^ ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(off + len - 1)) * 37)
+            ^ ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(off + (len >> 1))) * 17)
+            ^ (len * 7);
         int slot = (h ^ (h >> 7)) & 127;
         string cached = pool[slot];
-        if (cached != null && cached.Length == len && Buffer.SequenceEqual(s, off, cached, 0, len)) {
+        if (cached != null && cached.Length == len && XmlDoc.BytesEqualStr(bp, off, cached, len)) {
             return cached;
         }
-        string created = s.Substring(off, len);
+        string created = this.src.Substring(off, len);
         pool[slot] = created;
         this.poolDirty = true;
         return created;
@@ -839,14 +898,17 @@ public class XmlDoc {
             pool = new string[128];
             this.valPool = pool;
         }
-        string s = this.src;
-        int h = ((s[off] & 255) * 131) ^ ((s[off + len - 1] & 255) * 37) ^ ((s[off + (len >> 1)] & 255) * 17) ^ (len * 7);
+        nint bp = this.bufPtr;
+        int h = ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)off) * 131)
+            ^ ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(off + len - 1)) * 37)
+            ^ ((int)NativeMemory.ReadUnaligned<byte>(bp + (nint)(off + (len >> 1))) * 17)
+            ^ (len * 7);
         int slot = (h ^ (h >> 7)) & 127;
         string cached = pool[slot];
-        if (cached != null && cached.Length == len && Buffer.SequenceEqual(s, off, cached, 0, len)) {
+        if (cached != null && cached.Length == len && XmlDoc.BytesEqualStr(bp, off, cached, len)) {
             return cached;
         }
-        string created = s.Substring(off, len);
+        string created = this.src.Substring(off, len);
         pool[slot] = created;
         this.poolDirty = true;
         return created;
@@ -864,7 +926,7 @@ public class XmlDoc {
         int nl = name.Length;
         if (this.slots[at].NameLen != nl) { return false; }
         if (nl == 0) { return true; }
-        return (this.src[no] == name[0]) && (nl == 1 || Buffer.SequenceEqual(this.src, no, name, 0, nl));
+        return XmlDoc.BytesEqualStr(this.bufPtr, no, name, nl);
     }
 
     private string SlotText(int at) {
@@ -903,10 +965,11 @@ public class XmlDoc {
     public string? Attr(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return null; }
         int nl = name.Length;
+        nint bp = this.bufPtr;
         int cur = this.slots[at].FirstAttr;
         while (cur >= 0) {
             if (this.attrs[cur].NameLen == nl
-                && (nl == 0 || Buffer.SequenceEqual(this.src, this.attrs[cur].NameOff, name, 0, nl))) {
+                && (nl == 0 || XmlDoc.BytesEqualStr(bp, this.attrs[cur].NameOff, name, nl))) {
                 return this.AttrValAt(cur);
             }
             cur = this.attrs[cur].NextAttr;
@@ -932,10 +995,11 @@ public class XmlDoc {
     public int Element(int at, string name) {
         if (at < 0 || at >= this.slotCount || name == null) { return -1; }
         int nl = name.Length;
+        nint bp = this.bufPtr;
         int c = this.slots[at].FirstChild;
         while (c >= 0) {
             if (this.slots[c].Kind == 0 && this.slots[c].NameLen == nl
-                && (nl == 0 || Buffer.SequenceEqual(this.src, this.slots[c].NameOff, name, 0, nl))) {
+                && (nl == 0 || XmlDoc.BytesEqualStr(bp, this.slots[c].NameOff, name, nl))) {
                 return c;
             }
             c = this.slots[c].NextSibling;

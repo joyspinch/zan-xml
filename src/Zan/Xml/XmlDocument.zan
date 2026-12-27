@@ -1,4 +1,5 @@
 using System;
+using System.Interop;
 using System.IO;
 using System.Text;
 
@@ -125,13 +126,16 @@ public class XmlDocument {
         XmlDoc? td = null;
         if (this._children == null) { td = this.tapeDoc; }
         if (td != null) {
+            XmlNode? rc = this._rootCache;
+            if (rc == null) {
+                return XmlDocument.SerializeTapeBytes(td, false);
+            }
             int cap = td.len + 64;
             if (cap < 256) { cap = 256; }
             StringBuilder sbTape = new StringBuilder(cap);
-            XmlNode? rc = this._rootCache;
             int c = td.firstDocChild;
             while (c >= 0) {
-                if (c == td.rootElement && rc != null) {
+                if (c == td.rootElement) {
                     XmlDocument.WriteNode(sbTape, rc, 0, false);
                 } else {
                     XmlDocument.WriteTapeSlot(sbTape, td, c, 0, false);
@@ -153,13 +157,16 @@ public class XmlDocument {
         XmlDoc? td = null;
         if (this._children == null) { td = this.tapeDoc; }
         if (td != null) {
+            XmlNode? rc = this._rootCache;
+            if (rc == null) {
+                return XmlDocument.SerializeTapeBytes(td, true);
+            }
             int cap = td.len + 256;
             if (cap < 256) { cap = 256; }
             StringBuilder sbTape = new StringBuilder(cap);
-            XmlNode? rc = this._rootCache;
             int c = td.firstDocChild;
             while (c >= 0) {
-                if (c == td.rootElement && rc != null) {
+                if (c == td.rootElement) {
                     XmlDocument.WriteNode(sbTape, rc, 0, true);
                     if (rc.kind != 0) { sbTape.Append("\n"); }
                 } else {
@@ -176,6 +183,269 @@ public class XmlDocument {
             if (children[i].kind != 0) { sb.Append("\n"); }
         }
         return sb.ToString();
+    }
+
+    [AlwaysInline]
+    private static void EnsureBuf(ref byte[] buf, int pos, int need) {
+        if (pos + need > buf.Length) {
+            XmlDocument.GrowBufSlow(ref buf, pos, need);
+        }
+    }
+
+    [NoInline]
+    private static void GrowBufSlow(ref byte[] buf, int pos, int need) {
+        long req = (long)pos + (long)need;
+        long cap = buf.Length < 256 ? 256L : (long)buf.Length * 2L;
+        while (cap < req) { cap = cap * 2L; }
+        if (cap > 2147483647L) { cap = req; }
+        byte[] grown = new byte[(int)cap];
+        if (pos > 0) { NativeMemory.Copy((nint)grown, (nint)buf, pos); }
+        buf = grown;
+    }
+
+    [AlwaysInline]
+    private static void PutByte(ref byte[] buf, ref int pos, byte b) {
+        XmlDocument.EnsureBuf(ref buf, pos, 1);
+        NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, b);
+        pos = pos + 1;
+    }
+
+    [AlwaysInline]
+    private static void PutBytes2(ref byte[] buf, ref int pos, byte b0, byte b1) {
+        XmlDocument.EnsureBuf(ref buf, pos, 2);
+        nint p = (nint)buf + (nint)pos;
+        NativeMemory.WriteUnaligned<byte>(p, b0);
+        NativeMemory.WriteUnaligned<byte>(p + (nint)1, b1);
+        pos = pos + 2;
+    }
+
+    [AlwaysInline]
+    private static void PutRaw(ref byte[] buf, ref int pos, nint src, int count) {
+        if (count <= 0) { return; }
+        XmlDocument.EnsureBuf(ref buf, pos, count);
+        NativeMemory.Copy((nint)buf + (nint)pos, src, count);
+        pos = pos + count;
+    }
+
+    [AlwaysInline]
+    private static void PutStr(ref byte[] buf, ref int pos, string s) {
+        int n = s.Length;
+        if (n <= 0) { return; }
+        XmlDocument.EnsureBuf(ref buf, pos, n);
+        NativeMemory.Copy((nint)buf + (nint)pos, (nint)s, n);
+        pos = pos + n;
+    }
+
+    [AlwaysInline]
+    private static void PutIndent(ref byte[] buf, ref int pos, int depth, bool pretty) {
+        if (!pretty || depth <= 0) { return; }
+        int rem = depth * 2;
+        XmlDocument.EnsureBuf(ref buf, pos, rem);
+        nint sp = (nint)XmlDocument.IndentSpaces;
+        nint dst = (nint)buf + (nint)pos;
+        while (rem >= 32) {
+            NativeMemory.Copy(dst, sp, 32);
+            dst = dst + (nint)32;
+            rem = rem - 32;
+        }
+        if (rem > 0) {
+            NativeMemory.Copy(dst, sp, rem);
+        }
+        pos = pos + depth * 2;
+    }
+
+    private static void EscapeRunsBytes(ref byte[] buf, ref int pos, nint tp, int offset, int count, bool isAttr) {
+        if (count <= 0) { return; }
+        int end = offset + count;
+        int hit = isAttr ? XmlScan.FindEscapeAttr(tp, offset, end) : XmlScan.FindEscapeText(tp, offset, end);
+        if (hit < 0) {
+            XmlDocument.PutRaw(ref buf, ref pos, tp + (nint)offset, count);
+            return;
+        }
+        int from = offset;
+        while (hit >= 0) {
+            if (hit > from) {
+                XmlDocument.PutRaw(ref buf, ref pos, tp + (nint)from, hit - from);
+            }
+            int c = (int)NativeMemory.ReadUnaligned<byte>(tp + (nint)hit);
+            if (c == 38) { XmlDocument.PutStr(ref buf, ref pos, "&amp;"); }
+            else if (c == 60) { XmlDocument.PutStr(ref buf, ref pos, "&lt;"); }
+            else if (c == 62) { XmlDocument.PutStr(ref buf, ref pos, "&gt;"); }
+            else if (c == 13) { XmlDocument.PutStr(ref buf, ref pos, "&#13;"); }
+            else if (isAttr && c == 34) { XmlDocument.PutStr(ref buf, ref pos, "&quot;"); }
+            else if (isAttr && c == 39) { XmlDocument.PutStr(ref buf, ref pos, "&#39;"); }
+            else if (isAttr && c == 10) { XmlDocument.PutStr(ref buf, ref pos, "&#10;"); }
+            else if (isAttr && c == 9) { XmlDocument.PutStr(ref buf, ref pos, "&#9;"); }
+            else { throw new XmlException("illegal XML control character"); }
+            from = hit + 1;
+            if (from >= end) { return; }
+            hit = isAttr ? XmlScan.FindEscapeAttr(tp, from, end) : XmlScan.FindEscapeText(tp, from, end);
+        }
+        if (from < end) {
+            XmlDocument.PutRaw(ref buf, ref pos, tp + (nint)from, end - from);
+        }
+    }
+
+    private static string SerializeTapeBytes(XmlDoc td, bool pretty) {
+        int cap = td.len + (pretty ? 256 : 64);
+        if (cap < 256) { cap = 256; }
+        byte[] buf = new byte[cap];
+        int pos = 0;
+        nint srcPtr = (nint)td.src;
+        int c = td.firstDocChild;
+        while (c >= 0) {
+            XmlDocument.WriteTapeSlotBytes(ref buf, ref pos, td, srcPtr, c, 0, pretty);
+            if (pretty && td.slots[c].Kind != 0) {
+                XmlDocument.PutByte(ref buf, ref pos, (byte)10);
+            }
+            c = td.slots[c].NextSibling;
+        }
+        return pos == 0 ? "" : Encoding.GetString(buf, 0, pos);
+    }
+
+    private static void WriteTapeAttrsBytes(ref byte[] buf, ref int pos, XmlDoc td, nint srcPtr, int cur) {
+        List<string>? ep = td.escPool;
+        XmlTapeAttr[] attrs = td.attrs;
+        while (cur >= 0) {
+            XmlTapeAttr a = attrs[cur];
+            int nl = a.NameLen;
+            XmlDocument.EnsureBuf(ref buf, pos, nl + 4);
+            nint dst = (nint)buf + (nint)pos;
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)32);
+            if (nl > 0) { NativeMemory.Copy(dst + (nint)1, srcPtr + (nint)a.NameOff, nl); }
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)(nl + 1), (byte)61);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)(nl + 2), (byte)34);
+            pos = pos + nl + 3;
+            if (a.ValOff >= 0) {
+                if (a.ValLen > 0) { XmlDocument.EscapeRunsBytes(ref buf, ref pos, srcPtr, a.ValOff, a.ValLen, true); }
+            } else if (ep != null && a.ValLen >= 0 && a.ValLen < ep.Count) {
+                string ev = ep[a.ValLen];
+                if (ev.Length > 0) { XmlDocument.EscapeRunsBytes(ref buf, ref pos, (nint)ev, 0, ev.Length, true); }
+            }
+            XmlDocument.PutByte(ref buf, ref pos, (byte)34);
+            cur = a.NextAttr;
+        }
+    }
+
+    private static void WriteTapeSlotBytes(ref byte[] buf, ref int pos, XmlDoc td, nint srcPtr, int slot, int depth, bool pretty) {
+        XmlTapeSlot s = td.slots[slot];
+        int kind = s.Kind;
+        if (kind == 0 && depth > XmlDocument.MaxDepth) {
+            throw new XmlException("XML nesting too deep to serialize (cycle?)");
+        }
+        List<string>? ep = td.escPool;
+        if (kind == 1) {
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) { XmlDocument.EscapeRunsBytes(ref buf, ref pos, srcPtr, s.ValOff, s.ValLen, false); }
+            } else if (ep != null && s.ValLen >= 0 && s.ValLen < ep.Count) {
+                string ev = ep[s.ValLen];
+                if (ev.Length > 0) { XmlDocument.EscapeRunsBytes(ref buf, ref pos, (nint)ev, 0, ev.Length, false); }
+            }
+            return;
+        }
+        if (kind == 2) {
+            if (s.ValOff >= 0) {
+                XmlDocument.PutStr(ref buf, ref pos, "<![CDATA[");
+                if (s.ValLen > 0) { XmlDocument.PutRaw(ref buf, ref pos, srcPtr + (nint)s.ValOff, s.ValLen); }
+                XmlDocument.PutStr(ref buf, ref pos, "]]>");
+            } else {
+                string cd = (ep != null && s.ValLen >= 0 && s.ValLen < ep.Count) ? ep[s.ValLen] : "";
+                StringBuilder tmpSb = new StringBuilder(cd.Length + 16);
+                XmlDocument.EmitCdata(tmpSb, cd);
+                XmlDocument.PutStr(ref buf, ref pos, tmpSb.ToString());
+            }
+            return;
+        }
+        if (kind == 3) {
+            XmlDocument.PutStr(ref buf, ref pos, "<!--");
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) { XmlDocument.PutRaw(ref buf, ref pos, srcPtr + (nint)s.ValOff, s.ValLen); }
+            } else if (ep != null && s.ValLen >= 0 && s.ValLen < ep.Count) {
+                XmlDocument.PutStr(ref buf, ref pos, ep[s.ValLen]);
+            }
+            XmlDocument.PutStr(ref buf, ref pos, "-->");
+            return;
+        }
+        if (kind == 4) {
+            XmlDocument.PutBytes2(ref buf, ref pos, (byte)60, (byte)63);
+            XmlDocument.PutRaw(ref buf, ref pos, srcPtr + (nint)s.NameOff, s.NameLen);
+            if (s.ValOff >= 0) {
+                if (s.ValLen > 0) {
+                    XmlDocument.PutByte(ref buf, ref pos, (byte)32);
+                    XmlDocument.PutRaw(ref buf, ref pos, srcPtr + (nint)s.ValOff, s.ValLen);
+                }
+            } else if (ep != null && s.ValLen >= 0 && s.ValLen < ep.Count && ep[s.ValLen].Length > 0) {
+                XmlDocument.PutByte(ref buf, ref pos, (byte)32);
+                XmlDocument.PutStr(ref buf, ref pos, ep[s.ValLen]);
+            }
+            XmlDocument.PutBytes2(ref buf, ref pos, (byte)63, (byte)62);
+            return;
+        }
+        if (kind == 5) {
+            XmlDocument.PutStr(ref buf, ref pos, "<?xml");
+            XmlDocument.WriteTapeAttrsBytes(ref buf, ref pos, td, srcPtr, s.FirstAttr);
+            XmlDocument.PutBytes2(ref buf, ref pos, (byte)63, (byte)62);
+            return;
+        }
+        if (kind == 6) {
+            if (s.ValOff >= 0 && s.ValLen > 0) {
+                XmlDocument.PutRaw(ref buf, ref pos, srcPtr + (nint)s.ValOff, s.ValLen);
+            } else if (ep != null && s.ValLen >= 0 && s.ValLen < ep.Count) {
+                XmlDocument.PutStr(ref buf, ref pos, ep[s.ValLen]);
+            }
+            return;
+        }
+        XmlDocument.PutIndent(ref buf, ref pos, depth, pretty);
+        int nl = s.NameLen;
+        XmlDocument.EnsureBuf(ref buf, pos, nl + 4);
+        NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, (byte)60);
+        if (nl > 0) { NativeMemory.Copy((nint)buf + (nint)(pos + 1), srcPtr + (nint)s.NameOff, nl); }
+        pos = pos + nl + 1;
+        if (s.FirstAttr >= 0) {
+            XmlDocument.WriteTapeAttrsBytes(ref buf, ref pos, td, srcPtr, s.FirstAttr);
+        }
+        if (s.ChildCount == 0) {
+            XmlDocument.PutBytes2(ref buf, ref pos, (byte)47, (byte)62);
+            if (pretty) { XmlDocument.PutByte(ref buf, ref pos, (byte)10); }
+            return;
+        }
+        XmlDocument.PutByte(ref buf, ref pos, (byte)62);
+        int fc = s.FirstChild;
+        if (pretty && s.ChildCount == 1 && fc >= 0
+            && (td.slots[fc].Kind == 1 || td.slots[fc].Kind == 2)
+            && XmlDocument.TapeSlotHasNonSpace(td, fc)) {
+            XmlDocument.WriteTapeSlotBytes(ref buf, ref pos, td, srcPtr, fc, depth + 1, pretty);
+            XmlDocument.EnsureBuf(ref buf, pos, nl + 4);
+            nint dst = (nint)buf + (nint)pos;
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)60);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)1, (byte)47);
+            if (nl > 0) { NativeMemory.Copy(dst + (nint)2, srcPtr + (nint)s.NameOff, nl); }
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)(nl + 2), (byte)62);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)(nl + 3), (byte)10);
+            pos = pos + nl + 4;
+            return;
+        }
+        if (pretty) { XmlDocument.PutByte(ref buf, ref pos, (byte)10); }
+        int ch = fc;
+        while (ch >= 0) {
+            if (!(pretty && td.slots[ch].Kind == 1 && !XmlDocument.TapeSlotHasNonSpace(td, ch))) {
+                XmlDocument.WriteTapeSlotBytes(ref buf, ref pos, td, srcPtr, ch, depth + 1, pretty);
+            }
+            ch = td.slots[ch].NextSibling;
+        }
+        XmlDocument.PutIndent(ref buf, ref pos, depth, pretty);
+        XmlDocument.EnsureBuf(ref buf, pos, nl + 4);
+        nint dst2 = (nint)buf + (nint)pos;
+        NativeMemory.WriteUnaligned<byte>(dst2, (byte)60);
+        NativeMemory.WriteUnaligned<byte>(dst2 + (nint)1, (byte)47);
+        if (nl > 0) { NativeMemory.Copy(dst2 + (nint)2, srcPtr + (nint)s.NameOff, nl); }
+        NativeMemory.WriteUnaligned<byte>(dst2 + (nint)(nl + 2), (byte)62);
+        if (pretty) {
+            NativeMemory.WriteUnaligned<byte>(dst2 + (nint)(nl + 3), (byte)10);
+            pos = pos + nl + 4;
+        } else {
+            pos = pos + nl + 3;
+        }
     }
 
     // 零 DOM 物化 Tape 槽位直写核心（无任何 XmlNode / XmlAttribute / Substring 分配）。
@@ -299,12 +569,14 @@ public class XmlDocument {
         }
     }
 
+    [AlwaysInline]
     private static bool TapeSlotHasNonSpace(XmlDoc td, int slot) {
         XmlTapeSlot s = td.slots[slot];
         if (s.ValOff >= 0) {
+            nint sp = (nint)td.src;
             int end = s.ValOff + s.ValLen;
             for (int i = s.ValOff; i < end; i = i + 1) {
-                int c = td.src[i] & 255;
+                int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)i);
                 if (c != 32 && (c < 9 || c > 13)) { return true; }
             }
             return false;
@@ -532,35 +804,28 @@ public class XmlDocument {
     internal static void EscapeRunsSlice(StringBuilder sb, string t, int offset, int count, bool isAttr) {
         if (sb == null || t == null || count <= 0) { return; }
         nint tp = (nint)t;
-        if (count >= 16 && !XmlScan.HasByteUnder64Range(t, offset, count)) {
+        int end = offset + count;
+        int hit = isAttr ? XmlScan.FindEscapeAttr(tp, offset, end) : XmlScan.FindEscapeText(tp, offset, end);
+        if (hit < 0) {
             sb.Append(new StringView(tp + (nint)offset, count));
             return;
         }
-        int end = offset + count;
         int from = offset;
-        for (int i = offset; i < end; i = i + 1) {
-            int c = t[i] & 255;
-            // 所有需转义字符（\t,\n,\r,",&,',<,>）与非法 C0 控制符均 <= 62，单分支跳过全部字母与 UTF-8 字节。
-            if (c > 62) { continue; }
-            if (c < 32 && c != 9 && c != 10 && c != 13) {
-                throw new XmlException("illegal XML control character");
-            }
-            string? rep = null;
-            if (c == 38) { rep = "&amp;"; }
-            else if (c == 60) { rep = "&lt;"; }
-            else if (c == 62) { rep = "&gt;"; }
-            else if (c == 13) { rep = "&#13;"; }
-            else if (isAttr) {
-                if (c == 34) { rep = "&quot;"; }
-                else if (c == 39) { rep = "&#39;"; }
-                else if (c == 10) { rep = "&#10;"; }
-                else if (c == 9) { rep = "&#9;"; }
-            }
-            if (rep != null) {
-                if (i > from) { sb.Append(new StringView(tp + (nint)from, i - from)); }
-                sb.Append(rep);
-                from = i + 1;
-            }
+        while (hit >= 0) {
+            if (hit > from) { sb.Append(new StringView(tp + (nint)from, hit - from)); }
+            int c = (int)NativeMemory.ReadUnaligned<byte>(tp + (nint)hit);
+            if (c == 38) { sb.Append("&amp;"); }
+            else if (c == 60) { sb.Append("&lt;"); }
+            else if (c == 62) { sb.Append("&gt;"); }
+            else if (c == 13) { sb.Append("&#13;"); }
+            else if (isAttr && c == 34) { sb.Append("&quot;"); }
+            else if (isAttr && c == 39) { sb.Append("&#39;"); }
+            else if (isAttr && c == 10) { sb.Append("&#10;"); }
+            else if (isAttr && c == 9) { sb.Append("&#9;"); }
+            else { throw new XmlException("illegal XML control character"); }
+            from = hit + 1;
+            if (from >= end) { return; }
+            hit = isAttr ? XmlScan.FindEscapeAttr(tp, from, end) : XmlScan.FindEscapeText(tp, from, end);
         }
         if (from < end) {
             sb.Append(new StringView(tp + (nint)from, end - from));
@@ -575,13 +840,13 @@ public class XmlDocument {
     public static bool IsValidXmlName(string name) {
         if (name == null || name.Length == 0) { return false; }
         int n = name.Length;
-        Span<byte> buf = new Span<byte>((nint)name, n);
-        int c0 = buf[0] & 255;
+        nint np = (nint)name;
+        int c0 = (int)NativeMemory.ReadUnaligned<byte>(np);
         if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95 || c0 == 58 || c0 >= 128)) {
             return false;
         }
         for (int i = 1; i < n; i = i + 1) {
-            int c = buf[i] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(np + (nint)i);
             if (c < 64) {
                 if ((0x07FF600000000000L & (1L << c)) == 0L) { return false; }
             } else if (c < 128) {
@@ -636,12 +901,13 @@ public class XmlDocument {
         if (pretty) { sb.Append("\n"); }
     }
 
+    [AlwaysInline]
     private static bool HasNonSpace(string s) {
         if (s == null) { return false; }
         int n = s.Length;
-        Span<byte> buf = new Span<byte>((nint)s, n);
+        nint sp = (nint)s;
         for (int i = 0; i < n; i = i + 1) {
-            int c = buf[i] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)i);
             if (c != 32 && (c < 9 || c > 13)) { return true; }
         }
         return false;
