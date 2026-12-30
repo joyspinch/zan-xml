@@ -37,7 +37,7 @@ class XmlDocTests {
         XmlScratch sc = XmlDoc.RentScratch();
         try {
             XmlDoc d = sc.ScratchDoc;
-            Check(d != null && d.src == "" && d.slots == null && d.attrs == null
+            Check(d != null && d.src == "" && d.slots.Length == 0 && d.attrs.Length == 0
                 && d.slotCount == 0 && d.attrCount == 0 && (d.escPool == null || d.escPool.Count == 0), "released tape");
             Check(sc.Slots.Length <= XmlScratch.MaxRetainedSlots && sc.Attrs.Length <= XmlScratch.MaxRetainedAttrs,
                 "retained capacity");
