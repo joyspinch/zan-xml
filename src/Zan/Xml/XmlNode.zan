@@ -1,5 +1,4 @@
 using System;
-using System.Text;
 namespace Zan.Xml;
 
 // XML 树节点：以 kind 区分元素(0)/文本(1)/CDATA(2)/注释(3)/PI(4)/声明(5)/DOCTYPE(6)。

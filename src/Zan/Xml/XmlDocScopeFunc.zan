@@ -1,0 +1,4 @@
+
+namespace Zan.Xml;
+
+public delegate T XmlDocScopeFunc<T>(XmlDoc doc);

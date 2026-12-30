@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Interop;
 using System.Text;
 using System.Threading;
 
@@ -1240,6 +1239,4 @@ public class XmlDoc {
     }
 }
 
-public delegate void XmlDocScopeAction(XmlDoc doc);
 
-public delegate T XmlDocScopeFunc<T>(XmlDoc doc);

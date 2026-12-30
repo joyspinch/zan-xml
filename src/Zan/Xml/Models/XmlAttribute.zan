@@ -1,4 +1,3 @@
-using System;
 namespace Zan.Xml;
 
 // XML 属性。名字原样保留（可带命名空间前缀，如 D:href）；
