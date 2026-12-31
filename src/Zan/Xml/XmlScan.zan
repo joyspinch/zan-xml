@@ -8,9 +8,13 @@ namespace Zan.Xml;
 internal class XmlScan {
     // 单遍扫描属性引号内字节：命中闭合引号 q 返回 >= 0；
     // 命中 '<'、'&'、'\r' 或非法 C0 控制符返回 -1 - hitPos；到末尾未闭合返回 end。
+    [AlwaysInline]
     internal static int ScanAttr(string s, int pos, int end, int quote) {
+        return XmlScan.ScanAttrPtr((nint)s, pos, end, quote);
+    }
+
+    internal static int ScanAttrPtr(nint addr, int pos, int end, int quote) {
         if (pos >= end) { return end; }
-        nint addr = (nint)s;
         if (end - pos >= 16) {
             Vector128 vq = Vector128.Create((byte)quote);
             Vector128 vlt = Vector128.Create((byte)60);
@@ -50,9 +54,13 @@ internal class XmlScan {
 
     // 单遍扫描文本节点字节：干净抵达 '<' 或 end（且不含 "]]>"、'&'、'\r'、非法 C0）返回 >= 0；
     // 命中 '&'、'\r'、非法 C0 控制符或 "]]>" 返回 -1 - hitPos。
+    [AlwaysInline]
     internal static int ScanText(string s, int pos, int end) {
+        return XmlScan.ScanTextPtr((nint)s, pos, end);
+    }
+
+    internal static int ScanTextPtr(nint addr, int pos, int end) {
         if (pos >= end) { return end; }
-        nint addr = (nint)s;
         if (end - pos >= 16) {
             Vector128 vlt = Vector128.Create((byte)60);
             Vector128 vamp = Vector128.Create((byte)38);
@@ -117,6 +125,43 @@ internal class XmlScan {
             pos = pos + 1;
         }
         return end;
+    }
+
+    internal static int IndexOfBytePtr(nint addr, int pos, int end, byte needle) {
+        if (end - pos >= 16) {
+            Vector128 vn = Vector128.Create(needle);
+            while (end - pos >= 16) {
+                Vector128 matched = Vector128.Equals(Vector128.Load(addr + (nint)pos), vn);
+                if (matched.Low != 0L) { return pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3); }
+                if (matched.High != 0L) { return pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3); }
+                pos = pos + 16;
+            }
+        }
+        while (pos < end) {
+            if (NativeMemory.ReadUnaligned<byte>(addr + (nint)pos) == needle) { return pos; }
+            pos = pos + 1;
+        }
+        return -1;
+    }
+
+    internal static int IndexOfAny2Ptr(nint addr, int pos, int end, byte b0, byte b1) {
+        if (end - pos >= 16) {
+            Vector128 v0 = Vector128.Create(b0);
+            Vector128 v1 = Vector128.Create(b1);
+            while (end - pos >= 16) {
+                Vector128 chunk = Vector128.Load(addr + (nint)pos);
+                Vector128 matched = Vector128.Or(Vector128.Equals(chunk, v0), Vector128.Equals(chunk, v1));
+                if (matched.Low != 0L) { return pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3); }
+                if (matched.High != 0L) { return pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3); }
+                pos = pos + 16;
+            }
+        }
+        while (pos < end) {
+            byte b = NativeMemory.ReadUnaligned<byte>(addr + (nint)pos);
+            if (b == b0 || b == b1) { return pos; }
+            pos = pos + 1;
+        }
+        return -1;
     }
 
     // 序列化文本节点精确扫描：仅在命中 '<'、'>'、'&'、'\r' 或非法 C0 控制符时返回位置，否则返回 -1。
@@ -195,13 +240,18 @@ internal class XmlScan {
     }
 
     // SIMD 检查原始 XML 字节中是否含有非法 C0 控制字符（返回首个非法位置，全部合法返回 -1）。
+    [AlwaysInline]
     internal static int FindIllegalControlByte(string s, int len) {
-        return XmlScan.FindIllegalControlByteRange(s, 0, len);
+        return XmlScan.FindIllegalControlBytePtr((nint)s, 0, len);
     }
 
+    [AlwaysInline]
     internal static int FindIllegalControlByteRange(string s, int offset, int count) {
+        return XmlScan.FindIllegalControlBytePtr((nint)s, offset, count);
+    }
+
+    internal static int FindIllegalControlBytePtr(nint addr, int offset, int count) {
         if (count <= 0) { return -1; }
-        nint addr = (nint)s;
         int i = offset;
         int end = offset + count;
         if (count >= 16) {
