@@ -273,8 +273,13 @@ public class XmlDoc {
         if (maxN > 0 && this.slotCount >= maxN) {
             throw new XmlException("XML node count exceeds MaxNodes limit");
         }
-        int ncap = this.slots.Length < 1024 ? 1024 : this.slots.Length * 2;
-        XmlTapeSlot[] grown = new XmlTapeSlot[ncap];
+        long ncapL = this.slots.Length < 1024 ? 1024L : (long)this.slots.Length * 2L;
+        if (maxN > 0 && ncapL > (long)maxN) { ncapL = (long)maxN; }
+        if (ncapL > 2147483647L) { ncapL = 2147483647L; }
+        if ((int)ncapL <= this.slotCount) {
+            throw new XmlException("XML slot capacity overflow");
+        }
+        XmlTapeSlot[] grown = new XmlTapeSlot[(int)ncapL];
         Array.Copy<XmlTapeSlot>(this.slots, 0, grown, 0, this.slotCount);
         this.slots = grown;
     }
@@ -296,8 +301,13 @@ public class XmlDoc {
         if (maxA > 0 && this.attrCount >= maxA) {
             throw new XmlException("XML attribute count exceeds MaxTotalAttributes limit");
         }
-        int ncap = this.attrs.Length < 1024 ? 1024 : this.attrs.Length * 2;
-        XmlTapeAttr[] grown = new XmlTapeAttr[ncap];
+        long ncapL = this.attrs.Length < 1024 ? 1024L : (long)this.attrs.Length * 2L;
+        if (maxA > 0 && ncapL > (long)maxA) { ncapL = (long)maxA; }
+        if (ncapL > 2147483647L) { ncapL = 2147483647L; }
+        if ((int)ncapL <= this.attrCount) {
+            throw new XmlException("XML attribute capacity overflow");
+        }
+        XmlTapeAttr[] grown = new XmlTapeAttr[(int)ncapL];
         Array.Copy<XmlTapeAttr>(this.attrs, 0, grown, 0, this.attrCount);
         this.attrs = grown;
     }
